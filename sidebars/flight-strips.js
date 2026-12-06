@@ -956,7 +956,6 @@ function workspaceStrip(s) {
     .borderWidth(1)
     .frame({ maxWidth: "infinity" })
     .onTap(() => selectWorkspace(s().id))
-    .onDoubleTap(() => setEditingId(s().id))
     .contextMenu(stripContextMenu(s));
 }
 
