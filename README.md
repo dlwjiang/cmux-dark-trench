@@ -1,6 +1,6 @@
 # cmux-dark-trench
 
-> Calm, high-clarity styling for dense multi-pane [cmux](https://cmux.com) workspaces — combining **Dark Trench + Wide Margins** pane separation with the **Flight Strips** Instrument Bay custom sidebar.
+> Calm, high-clarity styling for dense multi-pane [cmux](https://cmux.com) workspaces — combining **Dark Trench + Wide Margins** pane separation, the **Flight Strips** Instrument Bay custom sidebar, an **Antigravity CLI (`agy`) lifecycle bridge**, and workarounds for real-world `cmux` edge cases.
 
 ![cmux-dark-trench preview](assets/preview.svg)
 
@@ -10,34 +10,43 @@
 
 When running 4–6 split panes in cmux (multiple coding agents alongside live dev servers and logs), default edge-to-edge splits share the exact same background brightness, have minimal inner padding, and draw low-contrast hairlines — so adjacent surfaces bleed into one another and stacked tabs get forgotten.
 
-**cmux-dark-trench** fixes that using **100% native `cmux.json` + Ghostty config** (no forks, keeps official `cmux.app` auto-updates) paired with a custom **Flight Strips** sidebar:
+**cmux-dark-trench** fixes that using **100% native `cmux.json` + Ghostty config** (no forks, keeps official `cmux.app` auto-updates) paired with a hardened **Flight Strips** sidebar and companion hooks:
 
 - **Dark Trench seams + Wide Margins** — pitch-dark `#0b0908` split cuts with generous `24px × 14px` balanced inner padding so adjacent columns never visually collide.
 - **Pure Luminance Focus (zero loud borders)** — inactive splits dim smoothly (`0.72`) toward deep warm charcoal (`#0c0a08`), letting the active surface pop naturally without an orange or neon perimeter box.
 - **Automatic Multi-Tab Beacon** — sets `tabBarVisibility: "multiple-tabs"` and hides tab `×` clutter, so single-tab panes stay clean and **any visible tab bar immediately signals 2+ stacked tabs**.
-- **Flight Strips Sidebar** — turns cmux's left sidebar into an Instrument Bay of raised workspace cards with inline agents, serving-port shells, focus markers, and clear status semantics.
+- **Flight Strips Sidebar** — turns cmux's left sidebar into an Instrument Bay of raised workspace cards with inline agents, serving-port shells, focus markers, right-of-title alert badges (never covering the `⌘1–9` workspace index), and deterministic state handling.
+- **Antigravity CLI Bridge + Password-Mode Port Fix** — fixes four real `cmux` v0.65.x lifecycle & port-detection pitfalls without modifying `cmux.app`.
 
 ---
 
 ## Quick Install
 
 ```bash
-git clone https://github.com/<your-username>/cmux-dark-trench.git
+git clone https://github.com/dlwjiang/cmux-dark-trench.git
 cd cmux-dark-trench
 ./install.sh
 ```
 
+For the full setup (including Antigravity CLI lifecycle hooks and the zsh Password-mode port-badge fix):
+
+```bash
+./install.sh --with-agy-hooks --with-zsh-ports
+```
+
 What `./install.sh` does (safely and non-destructively):
-1. Creates timestamped `.bak` backups of `~/.config/cmux/cmux.json` and `~/.config/ghostty/config`.
-2. Installs the native cmux config pack (`cmux.pack.json`) and Ghostty include (`ghostty-dark-trench.conf`) into `~/.config/cmux/packs/dark-trench/`.
+1. Creates timestamped `.bak` backups before touching any existing config file.
+2. Installs the native cmux config pack (`cmux.pack.json`), Ghostty include (`ghostty-dark-trench.conf`), and zsh Password-mode port bridge (`cmux-ports-password-mode.zsh`) into `~/.config/cmux/packs/dark-trench/`.
 3. Wires `"packs": ["./packs/dark-trench"]` into `~/.config/cmux/cmux.json` (preserving all your existing shortcuts, workspaces, and comments).
 4. Adds a single `config-file = ?...` include line to `~/.config/ghostty/config` (preserving your font, theme, and scroll settings).
-5. Installs `sidebars/flight-strips.js` and `sidebars/agy-title.py` into `~/.config/cmux/sidebars/`, selects `flight-strips`, and runs `cmux reload-config`.
+5. Installs `sidebars/flight-strips.js`, `sidebars/agy-cmux-bridge.py`, `sidebars/agy-title.py`, and `sidebars/agy-statusline.py` into `~/.config/cmux/sidebars/`, selects & reloads `flight-strips`, and runs `cmux reload-config`.
 
 **Options:**
 ```bash
-./install.sh --no-sidebar   # Pane styling only (keep your current sidebar)
-./install.sh --uninstall    # Cleanly remove pack reference, Ghostty include, and reload
+./install.sh --with-agy-hooks   # Also wire sidebars/agy-cmux-bridge.py into ~/.gemini/config/hooks.json
+./install.sh --with-zsh-ports   # Also source cmux-ports-password-mode.zsh from ~/.zshrc
+./install.sh --no-sidebar       # Pane styling only (keep your current sidebar)
+./install.sh --uninstall        # Cleanly remove pack reference, Ghostty/zsh/hook wiring, and reload
 ```
 
 ---
@@ -56,14 +65,14 @@ The pack registers three `settingPresets` in cmux so you can switch active-pane 
 
 ## Flight Strips Sidebar
 
-`sidebars/flight-strips.js` renders every workspace as a numbered raised Instrument Bay card — header with workspace title, project root path, and git branch, followed by compact agent and shell rows (separated by a hairline), `4×4` status LEDs, a `2px` right-edge focus bar on the active surface, live listening-port detection (ignoring macOS ephemeral IPC ports `>= 49152`), and stale-hook cleanup.
+`sidebars/flight-strips.js` renders every workspace as a numbered raised Instrument Bay card — header with `⌘1–9` index, workspace title, right-of-title alert badge, project root path, and git branch, followed by compact agent and shell rows (separated by a hairline), `5.5×5.5` status LEDs, direct-to-surface hover jump pills, a `2px` right-edge focus bar on the active surface, live listening-port detection (ignoring macOS ephemeral IPC ports `>= 49152`), and stale-hook / multi-agent tiebreaking cleanup. Right-click a card to rename, pin, mark read/unread, reorder, or close.
 
 ### Status Color Semantics
 
 | Color | Hex | Meaning |
 | :--- | :--- | :--- |
-| **Ruby Red** | `#E5484D` | Hard-blocked waiting for approval (`!` badge, `approve · <age>`) |
-| **cmux Blue** | `#5E9EFF` | Unread / needs attention (blue count badge, `done · <age>`, synced with cmux) |
+| **Ruby Red** | `#E5484D` | Hard-blocked waiting for approval or question (`!` badge, `approve · <age>`) |
+| **cmux Blue** | `#5E9EFF` | Unread / needs attention (blue count badge to the right of title, `done · <age>`, synced with cmux) |
 | **Amber Gold** | `#F5A524` | Agent actively working (`running · <age>`) |
 | **Emerald Green** | `#34D399` | Agent ready / idle (`ready · <age>`) |
 | **Amethyst** | `#A78BFA` | Shell actively listening on a server port (`:8765`, `:5174`, `< 49152`) |
@@ -71,18 +80,52 @@ The pack registers three `settingPresets` in cmux so you can switch active-pane 
 
 > **Tip:** To switch between Liquid Glass translucency and an opaque charcoal sidebar backdrop, edit `USE_GLASS_SURFACE` at the top of `~/.config/cmux/sidebars/flight-strips.js` and run `cmux sidebar reload flight-strips`.
 
-### Optional: Real Session Titles for Antigravity CLI (`agy`)
+---
 
-`sidebars/agy-title.py` reads `agy`'s session-state JSON from stdin and outputs the active `conversation_title`, so both cmux's tab bar and the Flight Strips sidebar display real conversation titles instead of generic `Antigravity`.
+## Known `cmux` Gotchas & Workarounds (Included)
 
-To enable it, add the following block to `~/.gemini/antigravity-cli/settings.json`:
+While running Flight Strips daily on `cmux` v0.65.x with multiple Antigravity (`agy`) agents and local dev servers, we hit several subtle `cmux` / hook edge cases. Every one of these is fixed in this repo without touching `cmux.app`:
 
+### 1. Socket Control Mode = `Password` breaks purple `:port` badges (`tty=nil`, `ports=[]`)
+- **Symptom:** If you enable **Settings → Automation → Socket Control Mode = Password** (required for mobile phone relay), every new terminal shows grey `shell` instead of purple `:3000` / `:8765` even when a dev server is actively listening.
+- **Root cause:** cmux's built-in zsh integration (`cmux-zsh-integration.zsh`) pipes `report_tty` and `ports_kick` to raw `/usr/bin/nc -U "$CMUX_SOCKET_PATH"` without authenticating. In Password mode, cmux returns `ERROR: Authentication required — send auth <password> first` and drops the message, so cmux never learns the pane's TTY (`tty=nil`) and skips port scanning (`ports=[]`).
+- **Fix included:** [`shell/cmux-ports-password-mode.zsh`](shell/cmux-ports-password-mode.zsh) (wire via `./install.sh --with-zsh-ports`). It uses cmux's bundled CLI (`$CMUX_BUNDLED_CLI_PATH rpc surface.report_tty` + `surface.ports_kick`) in the background, which authenticates automatically while keeping Password mode enabled.
+
+### 2. Resumed Antigravity sessions (`agy -c`) stuck on `ready` after a `cmux` restart
+- **Symptom:** Brand-new `agy` conversations show amber `running` normally, but any conversation resumed with `agy -c` from before a `cmux` restart stays stuck on green `ready · 1h` even while actively running tools.
+- **Root cause:** Resuming with `agy -c` skips Antigravity's `SessionStart` hook and fires `PreInvocation` (`prompt-submit`) directly. `~/.cmuxterm/antigravity-hook-sessions.json` still holds the conversation's dead pre-restart `pid`, and `cmux hooks enqueue antigravity prompt-submit` does not rotate a dead PID on an existing session — so `AgentChatSessionRegistry` forces `state=ended` on every hook.
+- **Fix included:** [`sidebars/agy-cmux-bridge.py`](sidebars/agy-cmux-bridge.py) (`pre-invocation`) inspects the conversation's record in `~/.cmuxterm/antigravity-hook-sessions.json`. When the recorded PID is dead, `agentLifecycle == "ended"`, or `surfaceId` moved to a new pane, it automatically emits `session-start` followed by `prompt-submit` (with a 5s dedupe guard), rotating the dead PID into `priorProcessGenerations` and restoring live `working` tracking on the very first turn.
+
+### 3. Background tasks / subagents flipping `running` → `ready` prematurely (`fullyIdle: false`)
+- **Symptom:** When an Antigravity root agent launches a background subagent or async command and yields its turn, cmux receives `Stop` and immediately flips the row from amber `running` to green `ready` while work is still in flight.
+- **Root cause:** Antigravity's `Stop` hook fires on intermediate yields with `"fullyIdle": false` (and continuation `terminationReason`s like `NO_TOOL_CALL`, `EARLY_CONTINUE`, `CHAINED`, `INJECTED_RESPONSE`), which cmux's default hook treats as a finished turn.
+- **Fix included:** [`sidebars/agy-cmux-bridge.py`](sidebars/agy-cmux-bridge.py) (`stop`) checks `fullyIdle` against a safe continuation allowlist (so errors, `USER_CANCELED`, and terminal limits still settle cleanly) and keeps the pane in `working` with a token-guarded `stop-reassert` that cancels immediately if a new prompt or `ask_question` arrives. Subagent hooks are strictly ignored so child turns never clobber the parent pane.
+
+### 4. Interactive questions (`ask_question`) not triggering Ruby Red `approve`
+- **Symptom:** When Antigravity asks you a multiple-choice question via `ask_question`, the sidebar stays amber `running` instead of turning Ruby Red `approve`.
+- **Root cause:** Antigravity does not emit cmux's `Notification` hook for `ask_question` tool calls.
+- **Fix included:** [`sidebars/agy-cmux-bridge.py`](sidebars/agy-cmux-bridge.py) bridges `PreToolUse` / `PostToolUse` (`matcher: "ask_question"`) to `permission_prompt` notifications, clears the unread state cleanly on answer/cancel/error, and clears any lingering `askPending` unread badge if the turn is aborted with `USER_CANCELED`.
+- **Note on native CLI approval prompts:** Antigravity's own interactive sandbox/permission approval dialogs do not currently emit a pre-prompt hook event, so Ruby Red `approve` currently covers `ask_question` and any agent that emits `Notification` / `needs_input` / `waiting_input` hooks (e.g. Claude Code / Codex / custom hooks).
+
+---
+
+## Optional Antigravity CLI Helpers
+
+### Antigravity Lifecycle Bridge (`agy-cmux-bridge.py`)
+Run `./install.sh --with-agy-hooks`, or merge [`hooks/antigravity-hooks.snippet.json`](hooks/antigravity-hooks.snippet.json) into `~/.gemini/config/hooks.json` (replacing `$HOME` with your absolute home path).
+
+### Real Session Titles & Custom Statusline (`agy-title.py`, `agy-statusline.py`)
+- `sidebars/agy-title.py` reads `agy`'s session-state JSON from stdin and outputs the active `conversation_title`.
+- `sidebars/agy-statusline.py` renders a TrueColor statusline with model family chip, effort pips, mode pills, git branch, 4-segment cwd path, context bar, quota, and cost.
+
+Add to `~/.gemini/antigravity-cli/settings.json`:
 ```json
 "title": {
   "type": "command",
   "command": "~/.config/cmux/sidebars/agy-title.py"
 }
 ```
+And in `agy`, run `/statusline ~/.config/cmux/sidebars/agy-statusline.py`.
 
 ---
 
@@ -90,15 +133,34 @@ To enable it, add the following block to `~/.gemini/antigravity-cli/settings.jso
 
 ```text
 cmux-dark-trench/
-├── cmux.pack.json             # Native cmux config pack (loaded via "packs" in cmux.json)
-├── ghostty-dark-trench.conf   # Standalone Ghostty padding & unfocused-split config
+├── cmux.pack.json                       # Native cmux config pack (loaded via "packs" in cmux.json)
+├── ghostty-dark-trench.conf             # Standalone Ghostty padding & unfocused-split config
 ├── sidebars/
-│   ├── flight-strips.js       # Instrument Bay custom sidebar
-│   └── agy-title.py           # Optional Antigravity CLI window-title helper
+│   ├── flight-strips.js                 # Instrument Bay custom sidebar
+│   ├── agy-cmux-bridge.py               # Antigravity lifecycle bridge (ask_question, fullyIdle, dead-PID heal, titles)
+│   ├── agy-title.py                     # Optional Antigravity CLI window-title helper
+│   └── agy-statusline.py                # Optional Antigravity CLI statusline
+├── shell/
+│   └── cmux-ports-password-mode.zsh     # Fixes TTY + :port badges when cmux Socket Control Mode = Password
+├── hooks/
+│   └── antigravity-hooks.snippet.json   # ~/.gemini/config/hooks.json snippet for agy-cmux-bridge.py
+├── tests/
+│   ├── verify_sidebar.mjs               # Flight Strips state-machine regression suite
+│   └── verify_bridge.py                 # agy-cmux-bridge.py regression suite
 ├── assets/
-│   └── preview.svg            # Visual overview
-├── install.sh                 # Non-destructive installer & --uninstall script
-└── LICENSE                    # MIT
+│   └── preview.svg                      # Visual overview
+├── install.sh                           # Non-destructive installer & --uninstall script
+└── LICENSE                              # MIT
+```
+
+## Running Tests
+
+```bash
+node --check sidebars/flight-strips.js
+node tests/verify_sidebar.mjs
+python3 tests/verify_bridge.py
+zsh -n shell/cmux-ports-password-mode.zsh
+bash -n install.sh
 ```
 
 ## Customization

@@ -9,23 +9,32 @@ CMUX_JSON="${CMUX_DIR}/cmux.json"
 GHOSTTY_DIR="${HOME}/.config/ghostty"
 GHOSTTY_CONFIG="${GHOSTTY_DIR}/config"
 GHOSTTY_INCLUDE="${PACK_DIR}/ghostty-dark-trench.conf"
+ZSH_PORTS_HOOK="${PACK_DIR}/cmux-ports-password-mode.zsh"
+ZSHRC="${HOME}/.zshrc"
+AGY_HOOKS_JSON="${HOME}/.gemini/config/hooks.json"
 PACK_REL="./packs/dark-trench"
 
 INSTALL_SIDEBAR=true
+WITH_AGY_HOOKS=false
+WITH_ZSH_PORTS=false
 UNINSTALL=false
 
 for arg in "$@"; do
   case "$arg" in
-    --no-sidebar) INSTALL_SIDEBAR=false ;;
-    --uninstall)  UNINSTALL=true ;;
+    --no-sidebar)    INSTALL_SIDEBAR=false ;;
+    --with-agy-hooks) WITH_AGY_HOOKS=true ;;
+    --with-zsh-ports) WITH_ZSH_PORTS=true ;;
+    --uninstall)     UNINSTALL=true ;;
     -h|--help)
       cat <<'USAGE'
 Usage: ./install.sh [options]
 
 Options:
-  --no-sidebar   Install only the Dark Trench pane styling (skip flight-strips sidebar)
-  --uninstall    Remove pack references, Ghostty include, and installed pack files
-  -h, --help     Show this help message
+  --no-sidebar      Install only the Dark Trench pane styling (skip flight-strips sidebar)
+  --with-agy-hooks  Wire sidebars/agy-cmux-bridge.py into ~/.gemini/config/hooks.json
+  --with-zsh-ports  Source cmux-ports-password-mode.zsh from ~/.zshrc (fixes :port badges in Password mode)
+  --uninstall       Remove pack references, Ghostty/zsh/hook wiring, and installed pack files
+  -h, --help        Show this help message
 USAGE
       exit 0
       ;;
@@ -85,6 +94,40 @@ PY
     echo "  Removed Ghostty include from ${GHOSTTY_CONFIG} (backup: ${GHOSTTY_CONFIG}.${TS}.bak)"
   fi
 
+  if [[ -f "$ZSHRC" ]] && grep -Fq "$ZSH_PORTS_HOOK" "$ZSHRC"; then
+    cp -p "$ZSHRC" "${ZSHRC}.${TS}.bak"
+    python3 - "$ZSHRC" "$ZSH_PORTS_HOOK" <<'PY'
+import sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+hook = sys.argv[2]
+lines = p.read_text(encoding="utf-8").splitlines()
+out = [l for l in lines if hook not in l and "# cmux-dark-trench (Password-mode" not in l]
+p.write_text("\n".join(out).rstrip("\n") + "\n", encoding="utf-8")
+PY
+    echo "  Removed zsh port-hook line from ${ZSHRC} (backup: ${ZSHRC}.${TS}.bak)"
+  fi
+
+  if [[ -f "$AGY_HOOKS_JSON" ]]; then
+    python3 - "$AGY_HOOKS_JSON" "${AGY_HOOKS_JSON}.${TS}.bak" <<'PY'
+import json, shutil, sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+bak = Path(sys.argv[2])
+try:
+    data = json.loads(p.read_text(encoding="utf-8"))
+except Exception:
+    sys.exit(0)
+if isinstance(data, dict) and "flight-strips-bridge" in data:
+    shutil.copy2(p, bak)
+    del data["flight-strips-bridge"]
+    p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    print(f"  Removed flight-strips-bridge from {p} (backup: {bak})")
+PY
+  fi
+
   rm -rf "$PACK_DIR"
   echo "  Removed ${PACK_DIR}"
 
@@ -103,14 +146,17 @@ mkdir -p "$PACK_DIR" "$SIDEBAR_DIR" "$GHOSTTY_DIR"
 # 1. Copy pack files
 cp -p "${SCRIPT_DIR}/cmux.pack.json" "${PACK_DIR}/cmux.pack.json"
 cp -p "${SCRIPT_DIR}/ghostty-dark-trench.conf" "${GHOSTTY_INCLUDE}"
+cp -p "${SCRIPT_DIR}/shell/cmux-ports-password-mode.zsh" "${ZSH_PORTS_HOOK}"
 echo "  Installed pack -> ${PACK_DIR}"
 
-# 2. Copy custom sidebar files
+# 2. Copy custom sidebar & Antigravity helper files
 if [[ "$INSTALL_SIDEBAR" == "true" ]]; then
   cp -p "${SCRIPT_DIR}/sidebars/flight-strips.js" "${SIDEBAR_DIR}/flight-strips.js"
+  cp -p "${SCRIPT_DIR}/sidebars/agy-cmux-bridge.py" "${SIDEBAR_DIR}/agy-cmux-bridge.py"
   cp -p "${SCRIPT_DIR}/sidebars/agy-title.py" "${SIDEBAR_DIR}/agy-title.py"
-  chmod +x "${SIDEBAR_DIR}/agy-title.py"
-  echo "  Installed sidebar -> ${SIDEBAR_DIR}/flight-strips.js (+ agy-title.py)"
+  cp -p "${SCRIPT_DIR}/sidebars/agy-statusline.py" "${SIDEBAR_DIR}/agy-statusline.py"
+  chmod +x "${SIDEBAR_DIR}/agy-cmux-bridge.py" "${SIDEBAR_DIR}/agy-title.py" "${SIDEBAR_DIR}/agy-statusline.py"
+  echo "  Installed sidebar -> ${SIDEBAR_DIR}/flight-strips.js (+ agy-cmux-bridge.py, agy-title.py, agy-statusline.py)"
 fi
 
 # 3. Wire pack into ~/.config/cmux/cmux.json (JSONC-safe, preserving comments & user config)
@@ -184,11 +230,63 @@ else
   echo "  Added Ghostty include -> ${GHOSTTY_CONFIG}"
 fi
 
-# 5. Validate, select sidebar, and reload cmux live
+# 5. Optional: wire Antigravity CLI bridge hooks into ~/.gemini/config/hooks.json
+if [[ "$WITH_AGY_HOOKS" == "true" ]]; then
+  mkdir -p "$(dirname "$AGY_HOOKS_JSON")"
+  if [[ -f "$AGY_HOOKS_JSON" ]]; then
+    cp -p "$AGY_HOOKS_JSON" "${AGY_HOOKS_JSON}.${TS}.bak"
+    echo "  Backed up ${AGY_HOOKS_JSON} -> ${AGY_HOOKS_JSON}.${TS}.bak"
+  fi
+  python3 - "$AGY_HOOKS_JSON" "${SCRIPT_DIR}/hooks/antigravity-hooks.snippet.json" "${SIDEBAR_DIR}/agy-cmux-bridge.py" <<'PY'
+import json, sys
+from pathlib import Path
+
+hooks_path = Path(sys.argv[1])
+snippet_path = Path(sys.argv[2])
+bridge_path = sys.argv[3]
+
+snippet_text = snippet_path.read_text(encoding="utf-8").replace(
+    "$HOME/.config/cmux/sidebars/agy-cmux-bridge.py",
+    bridge_path,
+)
+snippet = json.loads(snippet_text)
+
+if hooks_path.exists():
+    existing = json.loads(hooks_path.read_text(encoding="utf-8"))
+    if not isinstance(existing, dict):
+        raise SystemExit(f"Expected JSON object in {hooks_path}")
+else:
+    existing = {}
+
+existing["flight-strips-bridge"] = snippet["flight-strips-bridge"]
+hooks_path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+print(f"  Wired flight-strips-bridge hooks into {hooks_path}")
+PY
+fi
+
+# 6. Optional: wire Password-mode zsh port-detection bridge into ~/.zshrc
+if [[ "$WITH_ZSH_PORTS" == "true" ]]; then
+  if [[ -f "$ZSHRC" ]]; then
+    cp -p "$ZSHRC" "${ZSHRC}.${TS}.bak"
+    echo "  Backed up ${ZSHRC} -> ${ZSHRC}.${TS}.bak"
+  else
+    touch "$ZSHRC"
+  fi
+  ZSH_SOURCE_LINE="[[ -f \"${ZSH_PORTS_HOOK}\" ]] && source \"${ZSH_PORTS_HOOK}\""
+  if grep -Fq "$ZSH_PORTS_HOOK" "$ZSHRC"; then
+    echo "  ~/.zshrc already sources cmux-ports-password-mode.zsh."
+  else
+    printf '\n# cmux-dark-trench (Password-mode TTY & listening-port badge bridge)\n%s\n' "$ZSH_SOURCE_LINE" >> "$ZSHRC"
+    echo "  Added Password-mode port bridge -> ${ZSHRC} (run 'source ~/.zshrc' or open a new pane)"
+  fi
+fi
+
+# 7. Validate, select sidebar, and reload cmux live
 if [[ -n "$CMUX_BIN" ]]; then
   if [[ "$INSTALL_SIDEBAR" == "true" ]]; then
     "$CMUX_BIN" sidebar validate flight-strips || true
     "$CMUX_BIN" sidebar select flight-strips || true
+    "$CMUX_BIN" sidebar reload flight-strips || true
   fi
   "$CMUX_BIN" reload-config && echo "  Reloaded cmux live!" || echo "  Note: run 'cmux reload-config' once cmux is running."
 else

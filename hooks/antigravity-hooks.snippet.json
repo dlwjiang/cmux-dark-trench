@@ -1,0 +1,49 @@
+{
+  "flight-strips-bridge": {
+    "PreInvocation": [
+      {
+        "command": "$HOME/.config/cmux/sidebars/agy-cmux-bridge.py pre-invocation",
+        "timeout": 5,
+        "type": "command"
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "ask_question",
+        "hooks": [
+          {
+            "command": "$HOME/.config/cmux/sidebars/agy-cmux-bridge.py pre-ask",
+            "timeout": 5,
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "ask_question",
+        "hooks": [
+          {
+            "command": "$HOME/.config/cmux/sidebars/agy-cmux-bridge.py post-ask",
+            "timeout": 5,
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "command": "$HOME/.config/cmux/sidebars/agy-cmux-bridge.py stop",
+        "timeout": 5,
+        "type": "command"
+      }
+    ],
+    "SessionEnd": [
+      {
+        "command": "$HOME/.config/cmux/sidebars/agy-cmux-bridge.py session-end",
+        "timeout": 5,
+        "type": "command"
+      }
+    ]
+  }
+}

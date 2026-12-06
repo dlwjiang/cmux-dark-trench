@@ -72,12 +72,19 @@ const COLORS = {
   shellDivider: "#FFFFFF0C",
 };
 
-// Ignore zombie "working" / "needs_input" hook records with no activity for this long
+// Ignore zombie "working" hook records with no activity for this long
 // (e.g. an ephemeral `codex exec` or crashed CLI that exited without firing a stop hook).
+// Real `needs_input` questions are never expired purely by age.
 const STALE_WORKING_SECS = 4 * 3600;
 // If a pane's title has returned to a bare shell prompt/path and no agent hook fired
 // within this window, treat the pane as a plain shell rather than a ghost agent.
 const STALE_SHELL_AGENT_SECS = 60;
+// Recency windows for resolving multiple agent records on the same surface.
+const AGENT_RECENCY_TIE_SECS = 5;
+const AGENT_SAME_KIND_IDLE_OVERRIDE_SECS = 180;
+const AGENT_DIFF_KIND_IDLE_OVERRIDE_SECS = 90;
+// Max duration for optimistic local selection/title overrides before syncing back.
+const OVERRIDE_TTL_MS = 2000;
 // macOS ephemeral port floor (net.inet.ip.portrange.first); ports >= this are internal IPC
 // sockets (e.g. agy sidecar ports) rather than dev/web servers.
 const EPHEMERAL_PORT_FLOOR = 49152;
@@ -101,12 +108,43 @@ const AGENT_CLI_ALIASES = {
   kiro: ["kiro"],
 };
 
+const CLI_CANONICAL_KIND = new Map();
+for (const [canonical, aliases] of Object.entries(AGENT_CLI_ALIASES)) {
+  CLI_CANONICAL_KIND.set(canonical, canonical);
+  for (const alias of aliases) {
+    CLI_CANONICAL_KIND.set(alias, canonical);
+  }
+}
+
 // --- formatting & matching helpers -------------------------------------------
 const list = (v) => (Array.isArray(v) ? v : []);
 const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
 
+function epochNum(v) {
+  let n = null;
+  if (typeof v === "number" && Number.isFinite(v)) {
+    n = v;
+  } else if (typeof v === "string" && v.trim() !== "") {
+    const parsed = Number(v);
+    if (Number.isFinite(parsed)) n = parsed;
+  }
+  if (n === null) return null;
+  // Normalize millisecond timestamps to seconds.
+  return n > 1e12 ? n / 1000 : n;
+}
+
 function normId(id) {
   return id ? String(id).trim().toLowerCase() : "";
+}
+
+function normDir(path) {
+  if (!path) return "";
+  return String(path).trim().replace(/\/+$/, "");
+}
+
+function canonicalAgentKind(agent) {
+  const raw = String(agent?.kind || agent?.name || "").trim().toLowerCase();
+  return CLI_CANONICAL_KIND.get(raw) || raw;
 }
 
 function agentRank(a) {
@@ -114,28 +152,31 @@ function agentRank(a) {
 }
 
 function agentTimestamp(a) {
-  const last = num(a?.lastActivityAt) || 0;
-  const since = num(a?.sinceEpoch) || 0;
+  const last = epochNum(a?.lastActivityAt) || 0;
+  const since = epochNum(a?.sinceEpoch) || 0;
   return Math.max(last, since);
 }
 
 function isStaleWorkingAgent(a, now) {
   if (!a) return false;
-  if (a.status !== "working" && a.status !== "needs_input") return false;
+  // Never auto-delete an unanswered `needs_input` prompt purely by age.
+  if (a.status !== "working") return false;
   const ts = agentTimestamp(a);
   return now > 0 && ts > 0 && (now - ts) > STALE_WORKING_SECS;
+}
+
+function isBareShellProcessTitle(tab) {
+  const lower = String(tab?.title || "").trim().toLowerCase();
+  return (
+    lower === "zsh" || lower === "bash" || lower === "fish" || lower === "sh" ||
+    lower === "-zsh" || lower === "-bash" || lower === "-fish" || lower === "-sh"
+  );
 }
 
 function isPlainShellTitle(tab) {
   const raw = String(tab?.title || "").trim();
   if (!raw) return true;
-  const lower = raw.toLowerCase();
-  if (
-    lower === "zsh" || lower === "bash" || lower === "fish" ||
-    lower === "sh" || lower === "-zsh" || lower === "-bash"
-  ) {
-    return true;
-  }
+  if (isBareShellProcessTitle(tab)) return true;
   return raw.startsWith("~/") || raw.startsWith("/") || raw.startsWith("…/") || raw.startsWith(".../");
 }
 
@@ -143,15 +184,46 @@ function pickBetterAgent(prev, cur) {
   if (!prev) return cur;
   const pr = agentRank(prev);
   const cr = agentRank(cur);
+  const prevTs = agentTimestamp(prev);
+  const curTs = agentTimestamp(cur);
+  const prevActive = prev.status === "working" || prev.status === "needs_input";
+  const curActive = cur.status === "working" || cur.status === "needs_input";
+
+  if (prevTs > 0 && curTs > 0) {
+    // Two competing active records (e.g. stale crashed needs_input vs live working):
+    // prefer the newer one outside the brief tie window.
+    if (prevActive && curActive && Math.abs(curTs - prevTs) > AGENT_RECENCY_TIE_SECS) {
+      return curTs > prevTs ? cur : prev;
+    }
+    // Active vs idle: never let an idle record (e.g. a finishing subagent) hide
+    // a live `needs_input` gate; only let a substantially newer idle record beat
+    // a stale `working` ghost (90s across CLIs, 180s within the same CLI).
+    if (prevActive !== curActive) {
+      const activeRec = prevActive ? prev : cur;
+      const idleRec = prevActive ? cur : prev;
+      if (activeRec.status === "needs_input") {
+        return activeRec;
+      }
+      const sameKind = canonicalAgentKind(prev) === canonicalAgentKind(cur);
+      const overrideWindow = sameKind ? AGENT_SAME_KIND_IDLE_OVERRIDE_SECS : AGENT_DIFF_KIND_IDLE_OVERRIDE_SECS;
+      const activeTs = prevActive ? prevTs : curTs;
+      const idleTs = prevActive ? curTs : prevTs;
+      if (idleTs > activeTs + overrideWindow) {
+        return idleRec;
+      }
+      return activeRec;
+    }
+  }
+
   if (cr !== pr) return cr > pr ? cur : prev;
-  return agentTimestamp(cur) >= agentTimestamp(prev) ? cur : prev;
+  return curTs >= prevTs ? cur : prev;
 }
 
 function tabMatchesAgentCli(tab, agent) {
   const title = String(tab?.title || "").trim().toLowerCase();
   if (!title) return false;
   const firstToken = title.split(/\s+/)[0];
-  const kind = String(agent?.kind || agent?.name || "").trim().toLowerCase();
+  const kind = canonicalAgentKind(agent);
   const aliases = AGENT_CLI_ALIASES[kind] || (kind ? [kind] : []);
   for (const alias of aliases) {
     if (firstToken === alias || title === alias || title.startsWith(alias + " ") || title.startsWith(alias + "·")) {
@@ -224,17 +296,19 @@ function computeDominantRoot(entries) {
       bestW = w;
     }
   }
-  return (best && bestW / totalW >= 0.5) ? best : "";
+  // Require either a single root or a strict majority (>50%) so 50/50 ties
+  // between two unrelated repos do not arbitrarily claim the workspace branch.
+  return (best && (score.size === 1 || bestW / totalW > 0.5)) ? best : "";
 }
 
 function relativeDirDisplay(shortDir, headerRoot, tabTitle) {
-  // Handle truncated terminal titles like "…/monorepo/apps/web" when
+  // Handle truncated terminal titles like "…/Collab/apps/zoomflow-showcase" when
   // tab.directory still reports the repo root.
   const rawTitle = String(tabTitle || "").trim();
   if (headerRoot && (rawTitle.startsWith("…/") || rawTitle.startsWith(".../") )) {
     const leaf = dirTail(headerRoot);
     const marker = "/" + leaf + "/";
-    const idx = rawTitle.indexOf(marker);
+    const idx = rawTitle.lastIndexOf(marker);
     if (idx !== -1 && (!shortDir || shortDir === headerRoot)) {
       const sub = rawTitle.slice(idx + marker.length).replace(/\/+$/, "");
       if (sub) return sub;
@@ -261,7 +335,7 @@ function serverPortsOf(tab) {
   const out = [];
   for (const raw of list(tab?.ports)) {
     const p = Number(raw);
-    if (Number.isFinite(p) && p > 0 && p < EPHEMERAL_PORT_FLOOR && !out.includes(p)) {
+    if (Number.isInteger(p) && p >= 1 && p < EPHEMERAL_PORT_FLOOR && !out.includes(p)) {
       out.push(p);
     }
   }
@@ -361,6 +435,9 @@ function cleanAgentLabel(agent, tab, status) {
 
 function cleanShellLabel(tab) {
   const raw = String(tab?.title || "").trim();
+  if (isBareShellProcessTitle(tab)) {
+    return raw.toLowerCase().replace(/^-/, "");
+  }
   if (!raw || isPlainShellTitle(tab)) return "zsh";
   return raw;
 }
@@ -373,15 +450,18 @@ function isSelected(w) {
   selectTick();
   if (!w) return false;
   if (selectOverride) {
-    if (data.selectedId() === selectOverride) selectOverride = null;
-    else return w.id === selectOverride;
+    const expired = (Date.now() - selectOverride.setAt) > OVERRIDE_TTL_MS;
+    const confirmed = data.selectedId() === selectOverride.id;
+    const missing = !visibleWorkspaces().some((ws) => ws && ws.id === selectOverride.id);
+    if (confirmed || expired || missing) selectOverride = null;
+    else return w.id === selectOverride.id;
   }
   return !!w.selected;
 }
 
 function selectWorkspace(id) {
   if (!id) return;
-  selectOverride = id;
+  selectOverride = { id, setAt: Date.now() };
   setSelectTick(selectTick() + 1);
   cmux("workspace.select", { workspace_id: id });
 }
@@ -394,14 +474,16 @@ function focusSurface(wsId, surfaceId) {
   }
 }
 
-const closedOverride = new Set();
-const [closeTick, setCloseTick] = signal(0);
-
 function closeWorkspace(id) {
   if (!id) return;
-  closedOverride.add(id);
-  setCloseTick(closeTick() + 1);
-  cmux("workspace.close", { workspace_id: id });
+  if (selectOverride && selectOverride.id === id) {
+    selectOverride = null;
+    setSelectTick(selectTick() + 1);
+  }
+  // Pass force: true so cmux closes workspaces with active shells/agents instead
+  // of silently rejecting with workspaceCloseConfirmationRequired (no UI dialog
+  // is shown for socket-dispatched closes). Pinned workspaces remain protected.
+  cmux("workspace.close", { workspace_id: id, force: true });
 }
 
 const titleOverride = new Map();
@@ -411,9 +493,12 @@ function displayTitle(w) {
   titleTick();
   if (!w) return "untitled";
   if (titleOverride.has(w.id)) {
-    const t = titleOverride.get(w.id);
-    if (w.title === t) titleOverride.delete(w.id);
-    else return t;
+    const entry = titleOverride.get(w.id);
+    if (w.title === entry.title || (Date.now() - entry.setAt) > OVERRIDE_TTL_MS) {
+      titleOverride.delete(w.id);
+    } else {
+      return entry.title;
+    }
   }
   return w.title || "untitled";
 }
@@ -422,12 +507,7 @@ const [editingId, setEditingId] = signal(null);
 
 // --- data model --------------------------------------------------------------
 function visibleWorkspaces() {
-  closeTick();
-  const ws = list(data.workspaces());
-  for (const id of Array.from(closedOverride)) {
-    if (!ws.some((w) => w.id === id)) closedOverride.delete(id);
-  }
-  return ws.filter((w) => !closedOverride.has(w.id));
+  return list(data.workspaces());
 }
 
 function buildWorkspaceModel(w, index, now) {
@@ -436,12 +516,39 @@ function buildWorkspaceModel(w, index, now) {
   const unread = num(w.unread) || 0;
   const selected = isSelected(w);
 
-  // Step 1: Deduplicate live agents by normalized surfaceId; ignore "ended"
-  // and stale zombie "working"/"needs_input" hook records with no recent activity.
+  // Step 1: Suppress sessions explicitly marked "ended", then deduplicate live
+  // agents by normalized surfaceId; ignore stale zombie "working" hook records.
+  const endedTsBySession = new Map();
+  for (const a of rawAgents) {
+    if (!a || a.status !== "ended") continue;
+    const ts = agentTimestamp(a);
+    for (const rawKey of [a.sessionId, a.id]) {
+      const sk = normId(rawKey);
+      if (sk) {
+        const prevTs = endedTsBySession.get(sk);
+        if (prevTs === undefined || ts >= prevTs) endedTsBySession.set(sk, ts);
+      }
+    }
+  }
+
   const liveBySurface = new Map();
   const liveNoSurface = [];
   for (const a of rawAgents) {
     if (!a || a.status === "ended" || isStaleWorkingAgent(a, now)) continue;
+    const ts = agentTimestamp(a);
+    let supersededByEnd = false;
+    for (const rawKey of [a.sessionId, a.id]) {
+      const sk = normId(rawKey);
+      if (sk && endedTsBySession.has(sk)) {
+        const endTs = endedTsBySession.get(sk);
+        if (endTs > 0 && (ts === 0 || endTs > ts || (a.status === "idle" && endTs >= ts))) {
+          supersededByEnd = true;
+          break;
+        }
+      }
+    }
+    if (supersededByEnd) continue;
+
     const key = normId(a.surfaceId);
     if (key) {
       liveBySurface.set(key, pickBetterAgent(liveBySurface.get(key), a));
@@ -451,16 +558,16 @@ function buildWorkspaceModel(w, index, now) {
   }
   const liveAgents = [...liveBySurface.values(), ...liveNoSurface];
 
-  // Step 2: Index open tabs by every possible surface/tab ID (case-insensitive).
+  // Step 2: Index open tabs by every possible surface/panel/tab ID (case-insensitive).
   const tabByKey = new Map();
   tabs.forEach((t, i) => {
-    const k1 = normId(t?.surfaceId);
-    const k2 = normId(t?.id);
-    if (k1) tabByKey.set(k1, i);
-    if (k2 && !tabByKey.has(k2)) tabByKey.set(k2, i);
+    for (const rawKey of [t?.surfaceId, t?.panelId, t?.id]) {
+      const k = normId(rawKey);
+      if (k && !tabByKey.has(k)) tabByKey.set(k, i);
+    }
   });
 
-  // Pass 1: Direct normalized ID match (a.surfaceId -> t.surfaceId / t.id).
+  // Pass 1: Direct normalized ID match (a.surfaceId / a.panelId -> t.surfaceId / t.panelId / t.id).
   const matchedAgentByTab = new Array(tabs.length).fill(null);
   const matchedByHeuristic = new Array(tabs.length).fill(false);
   const unmatchedAgents = [];
@@ -476,21 +583,29 @@ function buildWorkspaceModel(w, index, now) {
     }
   }
 
-  // Pass 2: Fallback 1-to-1 pairing by CLI name + leaf directory if IDs differ.
+  // Pass 2: Fallback 1-to-1 pairing by CLI name + canonical full directory (then leaf) if IDs differ.
   unmatchedAgents.sort((a, b) => (agentRank(b) - agentRank(a)) || (agentTimestamp(b) - agentTimestamp(a)));
   const orphanActiveAgents = [];
 
   for (const a of unmatchedAgents) {
-    const aDir = dirTail(a.directory);
+    const aFullDir = normDir(a.directory);
+    const aDirLeaf = dirTail(a.directory);
     let bestIdx = -1;
+    let bestScore = 0;
     for (let i = 0; i < tabs.length; i += 1) {
       if (matchedAgentByTab[i]) continue;
       if (!tabMatchesAgentCli(tabs[i], a)) continue;
-      if (aDir && dirTail(tabs[i].directory) === aDir) {
-        bestIdx = i;
-        break;
+      let score = 1;
+      if (aFullDir && normDir(tabs[i].directory) === aFullDir) {
+        score = 3;
+      } else if (aDirLeaf && dirTail(tabs[i].directory) === aDirLeaf) {
+        score = 2;
       }
-      if (bestIdx === -1) bestIdx = i;
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = i;
+        if (score === 3) break;
+      }
     }
     if (bestIdx !== -1) {
       matchedAgentByTab[bestIdx] = a;
@@ -500,13 +615,23 @@ function buildWorkspaceModel(w, index, now) {
     }
   }
 
-  // Pass 3: Demote ghost agent records on panes whose title has returned to a bare shell.
+  // Pass 3: Demote ghost agent records on panes whose title has returned to a
+  // bare shell (e.g. Ctrl-C / crashed CLI without SessionEnd). Active working
+  // or needs_input agents are only demoted if the title is an explicit bare
+  // shell executable (`zsh`/`bash`/`fish`, never a path) for > 60s.
   for (let i = 0; i < tabs.length; i += 1) {
     const a = matchedAgentByTab[i];
     if (!a) continue;
+    const ts = agentTimestamp(a);
+    if (a.status === "working" || a.status === "needs_input") {
+      if (isBareShellProcessTitle(tabs[i]) && now > 0 && ts > 0 && (now - ts) > STALE_SHELL_AGENT_SECS) {
+        matchedAgentByTab[i] = null;
+      }
+      continue;
+    }
+    if (tabs[i] && tabs[i].hasUnread) continue;
     if (isPlainShellTitle(tabs[i])) {
-      const ts = agentTimestamp(a);
-      if (now <= 0 || ts <= 0 || (now - ts) > STALE_SHELL_AGENT_SECS) {
+      if (now > 0 && (ts <= 0 || (now - ts) > STALE_SHELL_AGENT_SECS)) {
         matchedAgentByTab[i] = null;
       }
     }
@@ -547,26 +672,28 @@ function buildWorkspaceModel(w, index, now) {
   const allSurfaces = [];
 
   function pushSurface(entry) {
-    const { tab, agent, idx, preferAgentFocus, shortDir } = entry;
-    const rowId = (tab && (tab.surfaceId || tab.id))
-      || (agent && (agent.surfaceId || ("agent:" + agent.id)))
-      || String(idx);
+    const { tab, agent, idx, shortDir } = entry;
+    const rowId = (tab && (tab.surfaceId || tab.panelId || tab.id))
+      || (agent && (agent.surfaceId || agent.panelId || (agent.id ? "agent:" + agent.id : "")))
+      || ("row:" + idx);
     const hasAgent = !!agent;
-    const rawStatus = hasAgent ? agent.status : "shell";
+    const rawStatus = hasAgent ? String(agent.status || "").trim() : "shell";
     const sPorts = hasAgent ? [] : serverPortsOf(tab);
 
     const surfaceHasUnread = !!(tab && tab.hasUnread);
     let status = "shell";
     if (rawStatus === "needs_input") status = "blocked";
     else if (rawStatus === "working") status = "work";
-    else if (hasAgent && unread > 0 && (surfaceHasUnread || agent === unreadHighlightAgent)) status = "attn";
-    else if (hasAgent) status = "idle";
+    else if (hasAgent && rawStatus === "idle" && unread > 0 && (surfaceHasUnread || agent === unreadHighlightAgent)) status = "attn";
+    else if (hasAgent && rawStatus === "idle") status = "idle";
+    else if (hasAgent) status = "unknown";
     else if (sPorts.length > 0) status = "serving";
+    else if (unread > 0 && surfaceHasUnread) status = "attn";
 
     const label = hasAgent ? cleanAgentLabel(agent, tab, status) : cleanShellLabel(tab);
     const relPath = relativeDirDisplay(shortDir, headerRoot, tab?.title);
 
-    const since = hasAgent ? (num(agent.sinceEpoch) ?? num(agent.lastActivityAt)) : null;
+    const since = hasAgent ? (epochNum(agent.sinceEpoch) ?? epochNum(agent.lastActivityAt)) : null;
     const lastTs = hasAgent ? agentTimestamp(agent) : 0;
     const elapsed = since !== null && now > 0 ? fmtElapsed(now - since) : "";
     const idleAge = lastTs > 0 && now > 0 ? fmtIdleAge(now - lastTs) : "";
@@ -594,7 +721,9 @@ function buildWorkspaceModel(w, index, now) {
       labelColor = "secondary";
       focusBorderColor = COLORS.work;
     } else if (status === "attn") {
-      rightText = idleAge ? "done · " + idleAge : (elapsed ? "done · " + elapsed : "unread");
+      rightText = hasAgent
+        ? (idleAge ? "done · " + idleAge : (elapsed ? "done · " + elapsed : "unread"))
+        : "unread";
       rightColor = COLORS.attn;
       rightHoverBg = COLORS.attnPillHover;
       ledColor = COLORS.attn;
@@ -607,6 +736,13 @@ function buildWorkspaceModel(w, index, now) {
       ledColor = COLORS.ready;
       labelColor = "secondary";
       focusBorderColor = COLORS.ready;
+    } else if (status === "unknown") {
+      rightText = rawStatus || "unknown";
+      rightColor = "tertiary";
+      rightHoverBg = COLORS.shellPillHover;
+      ledColor = COLORS.shellLed;
+      labelColor = "secondary";
+      focusBorderColor = COLORS.attn;
     } else if (status === "serving") {
       rightText = sPorts.slice(0, 2).map((p) => ":" + p).join(" ");
       rightColor = COLORS.serving;
@@ -616,9 +752,9 @@ function buildWorkspaceModel(w, index, now) {
       focusBorderColor = COLORS.serving;
     }
 
-    const focusTarget = preferAgentFocus
-      ? ((agent && agent.surfaceId) || (tab && tab.surfaceId) || "")
-      : ((tab && tab.surfaceId) || (agent && agent.surfaceId) || "");
+    const focusTarget = (tab && (tab.surfaceId || tab.panelId || tab.id))
+      || (agent && (agent.surfaceId || agent.panelId))
+      || "";
 
     allSurfaces.push({
       key: w.id + "::" + rowId,
@@ -664,8 +800,8 @@ function buildWorkspaceModel(w, index, now) {
     });
   }
 
-  // Sort: blocked -> work -> attn -> idle -> serving shells -> idle shells (preserving tab order within tier)
-  const tier = { blocked: 0, work: 1, attn: 2, idle: 3, serving: 4, shell: 5 };
+  // Sort: blocked -> work -> attn -> idle -> unknown -> serving shells -> idle shells (preserving tab order within tier)
+  const tier = { blocked: 0, work: 1, attn: 2, idle: 3, unknown: 4, serving: 5, shell: 6 };
   const indexed = allSurfaces.map((s, order) => ({ s, order }));
   indexed.sort((a, b) => (tier[a.s.status] - tier[b.s.status]) || (a.order - b.order));
   const sortedSurfaces = indexed.map((x) => x.s);
@@ -680,14 +816,20 @@ function buildWorkspaceModel(w, index, now) {
   const hot = hasBlocked || hasUnread || workCount > 0;
   const cold = !hot && agentSurfaces.length === 0 && !shellSurfaces.some((s) => s.status === "serving");
 
-  let badgeKind = "index";
-  let badgeText = String(index + 1);
+  const indexLabel = String(index + 1);
+  let alertBadge = null;
   if (hasBlocked) {
-    badgeKind = "blocked";
-    badgeText = blockedCount > 1 ? String(blockedCount) : "!";
+    alertBadge = {
+      id: "alert",
+      text: blockedCount > 1 ? String(blockedCount) : "!",
+      bg: COLORS.blockedBadgeBg,
+    };
   } else if (hasUnread) {
-    badgeKind = "unread";
-    badgeText = String(unread);
+    alertBadge = {
+      id: "alert",
+      text: String(unread),
+      bg: COLORS.attnBadgeBg,
+    };
   }
 
   const branch = w.branch ? w.branch + (w.dirty ? "*" : "") : "";
@@ -710,8 +852,8 @@ function buildWorkspaceModel(w, index, now) {
     hasUnread,
     hot,
     cold,
-    badgeKind,
-    badgeText,
+    indexLabel,
+    alertBadge,
     agentSurfaces,
     shellSurfaces,
     hasBothGroups: agentSurfaces.length > 0 && shellSurfaces.length > 0,
@@ -719,7 +861,7 @@ function buildWorkspaceModel(w, index, now) {
 }
 
 const stripItems = computed(() => {
-  const now = Math.floor(num(data.clock()?.epoch) ?? 0);
+  const now = Math.floor(epochNum(data.clock()?.epoch) ?? 0);
   return visibleWorkspaces().map((w, i) => buildWorkspaceModel(w, i, now));
 });
 
@@ -809,10 +951,12 @@ function workspaceEditStrip(s) {
       onSubmit: (t) => {
         const title = (t ?? "").trim();
         if (title) {
-          titleOverride.set(s().id, title);
+          titleOverride.set(s().id, { title, setAt: Date.now() });
           setTitleTick(titleTick() + 1);
           cmux("workspace.action", { action: "rename", workspace_id: s().id, title });
         } else {
+          titleOverride.delete(s().id);
+          setTitleTick(titleTick() + 1);
           cmux("workspace.action", { action: "clear_name", workspace_id: s().id });
         }
         setEditingId(null);
@@ -831,6 +975,7 @@ function workspaceEditStrip(s) {
 
 function workspaceStrip(s) {
   const pinItems = () => (s().pinned ? [{ id: "pin" }] : []);
+  const alertBadgeItems = () => (s().alertBadge ? [s().alertBadge] : []);
   const subItems = () => (s().headerSub ? [{ id: "sub", text: s().headerSub }] : []);
   const hdrBranchItems = () => (s().headerBranch ? [{ id: "br", text: s().headerBranch }] : []);
   const agentDividerItems = () => (s().hasBothGroups ? [{ id: "div" }] : []);
@@ -862,45 +1007,64 @@ function workspaceStrip(s) {
   return VStack({ spacing: 0 }, [
     // Header block: strong title + quiet dominant project root subtitle
     VStack({ spacing: 2 }, [
-      HStack({ spacing: 6 }, [
-        Text(() => s().badgeText)
-          .font(10)
-          .monospaced()
-          .weight(() => (s().badgeKind === "index" ? "regular" : "bold"))
-          .color(() => (s().badgeKind === "index" ? (s().selected ? "secondary" : "quaternary") : "white"))
-          .paddingHorizontal(() => (s().badgeKind === "index" ? 0 : 5))
-          .paddingVertical(() => (s().badgeKind === "index" ? 0 : 1))
-          .background(() => (
-            s().badgeKind === "blocked" ? COLORS.blockedBadgeBg
-              : s().badgeKind === "unread" ? COLORS.attnBadgeBg
-                : null
-          ))
-          .cornerRadius(8)
-          .frame(() => (s().badgeKind === "index" ? { minWidth: 14, alignment: "leading" } : { minWidth: 17, alignment: "center" })),
-
-        ForEach({ items: pinItems, key: (p) => p.id }, () =>
-          Image("pin.fill").font(8).color("tertiary")
-        ),
-
-        Text(() => s().title)
-          .font(14)
-          .weight("bold")
-          .lineLimit(1)
-          .truncation("tail")
-          .marquee()
-          .color(() => (s().cold && !s().selected ? "secondary" : "primary")),
-
-        Spacer({ minLength: 4 }),
-
-        ForEach({ items: hdrBranchItems, key: (b) => b.id }, (b) =>
-          Text(() => b().text)
+      ZStack({ alignment: "trailing" }, [
+        HStack({ spacing: 6 }, [
+          Text(() => s().indexLabel)
             .font(10)
             .monospaced()
+            .color(() => (s().selected ? "secondary" : "quaternary"))
+            .frame({ minWidth: 14, alignment: "leading" }),
+
+          ForEach({ items: pinItems, key: (p) => p.id }, () =>
+            Image("pin.fill").font(8).color("tertiary")
+          ),
+
+          Text(() => s().title)
+            .font(14)
+            .weight("bold")
             .lineLimit(1)
-            .color("quaternary")
-            .fixedSize()
-        ),
-      ]).paddingTrailing(4),
+            .truncation("tail")
+            .marquee()
+            .color(() => (s().cold && !s().selected ? "secondary" : "primary")),
+
+          ForEach({ items: alertBadgeItems, key: (b) => b.id }, (b) =>
+            Text(() => b().text)
+              .font(10)
+              .monospaced()
+              .weight("bold")
+              .color("white")
+              .paddingHorizontal(5.5)
+              .paddingVertical(1)
+              .background(() => b().bg)
+              .cornerRadius(8)
+              .frame({ minWidth: 17, alignment: "center" })
+              .fixedSize()
+          ),
+
+          Spacer({ minLength: 20 }),
+        ]).frame({ maxWidth: "infinity" }),
+
+        ZStack({ alignment: "trailing" }, [
+          ForEach({ items: hdrBranchItems, key: (b) => b.id }, (b) =>
+            Text(() => b().text)
+              .font(10)
+              .monospaced()
+              .lineLimit(1)
+              .color("quaternary")
+              .fixedSize()
+              .hideOnHover()
+          ),
+          Image("xmark")
+            .font(9)
+            .weight("semibold")
+            .color("secondary")
+            .padding(5)
+            .cornerRadius(10)
+            .hoverBackground("#FFFFFF28")
+            .showOnHover()
+            .onTap(() => closeWorkspace(s().id)),
+        ]),
+      ]).paddingTrailing(2),
 
       ForEach({ items: subItems, key: (sub) => sub.id }, (sub) =>
         HStack({ spacing: 0 }, [
@@ -956,6 +1120,7 @@ function workspaceStrip(s) {
     .borderWidth(1)
     .frame({ maxWidth: "infinity" })
     .onTap(() => selectWorkspace(s().id))
+    .onDoubleTap(() => setEditingId(s().id))
     .contextMenu(stripContextMenu(s));
 }
 
