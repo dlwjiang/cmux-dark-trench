@@ -56,24 +56,33 @@ The pack registers three `settingPresets` in cmux so you can switch active-pane 
 
 ## Flight Strips Sidebar
 
-`sidebars/flight-strips.js` renders every workspace as a distinct raised Instrument Bay card with inline **Agents** and **Shells** groups, relative subdirectories, idle recency, live listening-port detection (ignoring macOS ephemeral IPC ports `>= 49152`), and zombie-hook cleanup.
+`sidebars/flight-strips.js` renders every workspace as a numbered raised Instrument Bay card — header with workspace title, project root path, and git branch, followed by compact agent and shell rows (separated by a hairline), `4×4` status LEDs, a `2px` right-edge focus bar on the active surface, live listening-port detection (ignoring macOS ephemeral IPC ports `>= 49152`), and stale-hook cleanup.
 
 ### Status Color Semantics
 
 | Color | Hex | Meaning |
 | :--- | :--- | :--- |
-| **Ruby Red** | `#E5484D` | Hard-blocked waiting for approval (`needs_input`) |
-| **cmux Blue** | `#5E9EFF` | Unread / needs attention (synced with cmux native notifications) |
-| **Amber Gold** | `#F5A524` | Agent actively working / running |
-| **Emerald Green** | `#34D399` | Agent ready / idle |
-| **Amethyst** | `#A78BFA` | Shell actively listening on a server port (`< 49152`) |
-| **Dim Grey** | `#FFFFFF24` | Quiet idle shell |
+| **Ruby Red** | `#E5484D` | Hard-blocked waiting for approval (`!` badge, `approve · <age>`) |
+| **cmux Blue** | `#5E9EFF` | Unread / needs attention (blue count badge, `done · <age>`, synced with cmux) |
+| **Amber Gold** | `#F5A524` | Agent actively working (`running · <age>`) |
+| **Emerald Green** | `#34D399` | Agent ready / idle (`ready · <age>`) |
+| **Amethyst** | `#A78BFA` | Shell actively listening on a server port (`:8765`, `:5174`, `< 49152`) |
+| **Dim Grey** | `#FFFFFF24` | Quiet idle shell (`shell`) |
 
 > **Tip:** To switch between Liquid Glass translucency and an opaque charcoal sidebar backdrop, edit `USE_GLASS_SURFACE` at the top of `~/.config/cmux/sidebars/flight-strips.js` and run `cmux sidebar reload flight-strips`.
 
 ### Optional: Real Session Titles for Antigravity CLI (`agy`)
 
-`sidebars/agy-title.py` reads `agy`'s session-state JSON from stdin and outputs the active `conversation_title`, so both cmux's tab bar and the Flight Strips sidebar display real conversation titles instead of generic `agy`.
+`sidebars/agy-title.py` reads `agy`'s session-state JSON from stdin and outputs the active `conversation_title`, so both cmux's tab bar and the Flight Strips sidebar display real conversation titles instead of generic `Antigravity`.
+
+To enable it, add the following block to `~/.gemini/antigravity-cli/settings.json`:
+
+```json
+"title": {
+  "type": "command",
+  "command": "~/.config/cmux/sidebars/agy-title.py"
+}
+```
 
 ---
 

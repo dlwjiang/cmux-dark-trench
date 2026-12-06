@@ -1,233 +1,284 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 700" width="1280" height="700">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" width="1280" height="720">
   <defs>
-    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#14110f"/>
-      <stop offset="100%" stop-color="#0d0b09"/>
-    </linearGradient>
-    <linearGradient id="sidebarGrad" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#1b1715"/>
-      <stop offset="100%" stop-color="#161311"/>
-    </linearGradient>
-    <filter id="winShadow" x="-5%" y="-5%" width="110%" height="112%">
-      <feDropShadow dx="0" dy="14" stdDeviation="18" flood-color="#000000" flood-opacity="0.62"/>
-    </filter>
     <clipPath id="winClip">
-      <rect x="24" y="20" width="1232" height="632" rx="12" ry="12"/>
+      <rect x="0" y="0" width="1280" height="720" rx="10" ry="10"/>
     </clipPath>
   </defs>
 
-  <!-- Outer Canvas -->
-  <rect width="1280" height="700" fill="url(#bgGrad)"/>
-
-  <!-- Window Frame -->
-  <g filter="url(#winShadow)">
-    <rect x="24" y="20" width="1232" height="632" rx="12" ry="12" fill="#0b0908" stroke="#302924" stroke-width="1"/>
-  </g>
-
   <g clip-path="url(#winClip)">
-    <!-- LEFT SIDEBAR: Flight Strips Instrument Bay -->
-    <rect x="24" y="20" width="248" height="632" fill="url(#sidebarGrad)"/>
-    <line x1="272" y1="20" x2="272" y2="652" stroke="#0b0908" stroke-width="1.5"/>
-
-    <!-- Window traffic lights -->
-    <circle cx="44" cy="39" r="5" fill="#463d36"/>
-    <circle cx="60" cy="39" r="5" fill="#463d36"/>
-    <circle cx="76" cy="39" r="5" fill="#463d36"/>
-    <text x="100" y="43" fill="#8b7d70" font-family="-apple-system, BlinkMacSystemFont, SF Pro Text, sans-serif" font-size="11" font-weight="600" letter-spacing="0.06em">FLIGHT STRIPS</text>
-
-    <!-- Workspace Card 1: Selected / Active -->
-    <g transform="translate(36, 58)">
-      <rect width="224" height="176" rx="8" fill="#27221e" stroke="#4a4139" stroke-width="1"/>
-      <text x="12" y="22" fill="#f0e7dc" font-family="-apple-system, SF Pro Text, sans-serif" font-size="12.5" font-weight="600">studio-app</text>
-      <text x="12" y="37" fill="#8c7e71" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5">~/code/studio · main</text>
-      <line x1="10" y1="46" x2="214" y2="46" stroke="#38312b" stroke-width="1"/>
-
-      <!-- Agents group -->
-      <text x="12" y="61" fill="#776a5e" font-family="ui-monospace, Menlo, monospace" font-size="8.5" letter-spacing="0.06em">AGENTS</text>
-      <!-- Agent 1: Working (Amber) -->
-      <circle cx="17" cy="76" r="3.2" fill="#F5A524"/>
-      <text x="27" y="79" fill="#d8ccc0" font-family="-apple-system, SF Pro Text, sans-serif" font-size="11">agy · hero refraction</text>
-      <text x="184" y="79" fill="#F5A524" font-family="ui-monospace, Menlo, monospace" font-size="9.5">run</text>
-
-      <!-- Agent 2: Ready (Emerald) -->
-      <circle cx="17" cy="97" r="3.2" fill="#34D399"/>
-      <text x="27" y="100" fill="#c4b8ac" font-family="-apple-system, SF Pro Text, sans-serif" font-size="11">agy-c · vercel split</text>
-      <text x="184" y="100" fill="#34D399" font-family="ui-monospace, Menlo, monospace" font-size="9.5">2m</text>
-
-      <!-- Agent 3: Focused surface (2px right marker) -->
-      <rect x="6" y="108" width="212" height="22" rx="4" fill="#312b26"/>
-      <rect x="216" y="110" width="2" height="18" rx="1" fill="#34D399"/>
-      <circle cx="17" cy="119" r="3.2" fill="#34D399"/>
-      <text x="27" y="122" fill="#f3ebe2" font-family="-apple-system, SF Pro Text, sans-serif" font-size="11" font-weight="600">agy · cmux layout</text>
-      <text x="181" y="122" fill="#34D399" font-family="ui-monospace, Menlo, monospace" font-size="9.5">now</text>
-
-      <line x1="10" y1="136" x2="214" y2="136" stroke="#332c27" stroke-width="1"/>
-      <text x="12" y="149" fill="#776a5e" font-family="ui-monospace, Menlo, monospace" font-size="8.5" letter-spacing="0.06em">SHELLS</text>
-      <!-- Shell 1: Serving (Amethyst) -->
-      <circle cx="17" cy="162" r="3.2" fill="#A78BFA"/>
-      <text x="27" y="165" fill="#d3c6d8" font-family="ui-monospace, Menlo, monospace" font-size="10">apps/api</text>
-      <text x="174" y="165" fill="#A78BFA" font-family="ui-monospace, Menlo, monospace" font-size="9.5">:8000</text>
-    </g>
-
-    <!-- Workspace Card 2: Blocked (Ruby Red) -->
-    <g transform="translate(36, 246)">
-      <rect width="224" height="96" rx="8" fill="#2a1919" stroke="#662b2c" stroke-width="1"/>
-      <text x="12" y="22" fill="#f0e7dc" font-family="-apple-system, SF Pro Text, sans-serif" font-size="12.5" font-weight="600">billing-worker</text>
-      <rect x="158" y="10" width="54" height="16" rx="8" fill="#E5484D"/>
-      <text x="167" y="21" fill="#ffffff" font-family="-apple-system, SF Pro Text, sans-serif" font-size="9" font-weight="600">APPROVE</text>
-      <text x="12" y="37" fill="#9a7d7d" font-family="ui-monospace, Menlo, monospace" font-size="9.5">~/code/billing · feat/v2</text>
-      <line x1="10" y1="46" x2="214" y2="46" stroke="#452727" stroke-width="1"/>
-      <circle cx="17" cy="64" r="3.2" fill="#E5484D"/>
-      <text x="27" y="67" fill="#ecd6d6" font-family="-apple-system, SF Pro Text, sans-serif" font-size="11">claude · migration</text>
-      <text x="180" y="67" fill="#E5484D" font-family="ui-monospace, Menlo, monospace" font-size="9.5">wait</text>
-      <circle cx="17" cy="83" r="3.2" fill="#5e554d"/>
-      <text x="27" y="86" fill="#8b7f74" font-family="ui-monospace, Menlo, monospace" font-size="10">zsh · idle</text>
-    </g>
-
-    <!-- Workspace Card 3: Unread (cmux Blue) -->
-    <g transform="translate(36, 354)">
-      <rect width="224" height="84" rx="8" fill="#1b212a" stroke="#304869" stroke-width="1"/>
-      <text x="12" y="22" fill="#ece4da" font-family="-apple-system, SF Pro Text, sans-serif" font-size="12.5" font-weight="600">docs-site</text>
-      <circle cx="204" cy="18" r="4.5" fill="#3B82F6"/>
-      <text x="12" y="37" fill="#7d8da3" font-family="ui-monospace, Menlo, monospace" font-size="9.5">~/code/docs · main</text>
-      <line x1="10" y1="46" x2="214" y2="46" stroke="#283549" stroke-width="1"/>
-      <circle cx="17" cy="65" r="3.2" fill="#5E9EFF"/>
-      <text x="27" y="68" fill="#d0dceb" font-family="-apple-system, SF Pro Text, sans-serif" font-size="11">codex · audit done</text>
-      <text x="186" y="68" fill="#5E9EFF" font-family="ui-monospace, Menlo, monospace" font-size="9.5">1m</text>
-    </g>
-
-    <!-- Workspace Card 4: Quiet Idle -->
-    <g transform="translate(36, 450)">
-      <rect width="224" height="68" rx="8" fill="#1e1a17" stroke="#2d2722" stroke-width="1"/>
-      <text x="12" y="22" fill="#b8aca0" font-family="-apple-system, SF Pro Text, sans-serif" font-size="12" font-weight="600">dotfiles</text>
-      <text x="12" y="37" fill="#73675d" font-family="ui-monospace, Menlo, monospace" font-size="9.5">~/.config · main</text>
-      <circle cx="17" cy="54" r="3" fill="#4f4740"/>
-      <text x="27" y="57" fill="#7f7368" font-family="ui-monospace, Menlo, monospace" font-size="10">zsh · 14m</text>
-    </g>
-
-    <!-- Legend Footer in Sidebar -->
-    <text x="38" y="636" fill="#6b5f55" font-family="ui-monospace, Menlo, monospace" font-size="9.5">paneBorderColor #0b0908 · unfocused 0.72</text>
+    <!-- Base backdrop -->
+    <rect width="1280" height="720" fill="#25201c"/>
 
     <!-- ===========================================================
-         RIGHT AREA: 5-SURFACE DARK TRENCH + WIDE MARGINS TILED GRID
-         x = 273 .. 1256 (w=983), y = 20 .. 652 (h=632)
-         Left column: 273..691 (418px) | Right side: 692..1256 (564px)
+         LEFT SIDEBAR: Exact Flight Strips Instrument Bay (#25201c)
+         Width: 238px (18.6% of 1280px), matching real proportions
+         =========================================================== -->
+    <rect x="0" y="0" width="238" height="720" fill="#25201c"/>
+
+    <!-- Card 1: Unread (cmux Blue tint #313038 + blue circular badge "1") -->
+    <g transform="translate(8, 8)">
+      <rect width="222" height="106" rx="7" fill="#313038" stroke="#455b7a" stroke-width="1"/>
+      <circle cx="16" cy="18" r="6.5" fill="#3B82F6"/>
+      <text x="16" y="21.2" text-anchor="middle" fill="#ffffff" font-family="-apple-system, SF Pro Text, sans-serif" font-size="9" font-weight="700">1</text>
+      <text x="28" y="21.5" fill="#f0e8df" font-family="-apple-system, SF Pro Text, sans-serif" font-size="11.5" font-weight="600">relay-proxy</text>
+      <text x="20" y="33" fill="#8b8792" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5">~/code/relay</text>
+      <line x1="9" y1="40" x2="213" y2="40" stroke="#424350" stroke-width="0.8"/>
+
+      <!-- Agent rows (4x4 rounded-square LEDs, right-aligned status) -->
+      <rect x="12" y="49" width="4" height="4" rx="1" fill="#5E9EFF"/>
+      <text x="21" y="54" fill="#d9d5de" font-family="-apple-system, SF Pro Text, sans-serif" font-size="9.5">Antigravity</text>
+      <text x="208" y="54" text-anchor="end" fill="#5E9EFF" font-family="ui-monospace, Menlo, monospace" font-size="8.8" font-weight="600">done · 4m</text>
+
+      <rect x="12" y="65" width="4" height="4" rx="1" fill="#34D399"/>
+      <text x="21" y="70" fill="#c8c2bd" font-family="-apple-system, SF Pro Text, sans-serif" font-size="9.5">Post-fix verification…</text>
+      <text x="208" y="70" text-anchor="end" fill="#34D399" font-family="ui-monospace, Menlo, monospace" font-size="8.8">ready · 25m</text>
+
+      <line x1="9" y1="77" x2="213" y2="77" stroke="#3c3c47" stroke-width="0.7"/>
+      <rect x="12" y="84" width="4" height="4" rx="1" fill="#524f57"/>
+      <text x="21" y="89" fill="#817d85" font-family="ui-monospace, Menlo, monospace" font-size="9">zsh</text>
+      <text x="208" y="89" text-anchor="end" fill="#716e75" font-family="ui-monospace, Menlo, monospace" font-size="8.5">shell</text>
+
+      <rect x="12" y="96" width="4" height="4" rx="1" fill="#524f57"/>
+      <text x="21" y="101" fill="#817d85" font-family="ui-monospace, Menlo, monospace" font-size="9">zsh</text>
+      <text x="208" y="101" text-anchor="end" fill="#716e75" font-family="ui-monospace, Menlo, monospace" font-size="8.5">shell</text>
+    </g>
+
+    <!-- Card 2: Working agents + Amethyst serving port shell (#302b28) -->
+    <g transform="translate(8, 122)">
+      <rect width="222" height="128" rx="7" fill="#302b28" stroke="#423c37" stroke-width="1"/>
+      <text x="14" y="21" fill="#82786f" font-family="ui-monospace, Menlo, monospace" font-size="9.5">2</text>
+      <text x="26" y="21.5" fill="#e6ddd3" font-family="-apple-system, SF Pro Text, sans-serif" font-size="11.5" font-weight="600">monorepo</text>
+      <text x="20" y="33" fill="#82786f" font-family="ui-monospace, Menlo, monospace" font-size="8.5">~/code/monorepo · main*</text>
+      <line x1="9" y1="40" x2="213" y2="40" stroke="#3d3732" stroke-width="0.8"/>
+
+      <rect x="12" y="49" width="4" height="4" rx="1" fill="#F5A524"/>
+      <text x="21" y="54" fill="#d8cfc5" font-family="-apple-system, SF Pro Text, sans-serif" font-size="9.5">Refactor shader pipeline…</text>
+      <text x="208" y="54" text-anchor="end" fill="#F5A524" font-family="ui-monospace, Menlo, monospace" font-size="8.8">running · 2m</text>
+
+      <rect x="12" y="65" width="4" height="4" rx="1" fill="#F5A524"/>
+      <text x="21" y="70" fill="#c9bfb4" font-family="-apple-system, SF Pro Text, sans-serif" font-size="9.5">Antigravity</text>
+      <text x="208" y="70" text-anchor="end" fill="#F5A524" font-family="ui-monospace, Menlo, monospace" font-size="8.8">running · 36m</text>
+
+      <rect x="12" y="81" width="4" height="4" rx="1" fill="#34D399"/>
+      <text x="21" y="86" fill="#c2b8ad" font-family="-apple-system, SF Pro Text, sans-serif" font-size="9.5">Antigravity (resume)</text>
+      <text x="208" y="86" text-anchor="end" fill="#34D399" font-family="ui-monospace, Menlo, monospace" font-size="8.8">ready · 3h</text>
+
+      <line x1="9" y1="93" x2="213" y2="93" stroke="#3a342f" stroke-width="0.7"/>
+      <rect x="12" y="101" width="4" height="4" rx="1" fill="#A78BFA"/>
+      <text x="21" y="106" fill="#d3c8dc" font-family="ui-monospace, Menlo, monospace" font-size="9">zsh apps/web</text>
+      <text x="208" y="106" text-anchor="end" fill="#A78BFA" font-family="ui-monospace, Menlo, monospace" font-size="8.8" font-weight="600">:8765</text>
+
+      <rect x="12" y="116" width="4" height="4" rx="1" fill="#544d47"/>
+      <text x="21" y="121" fill="#82786f" font-family="ui-monospace, Menlo, monospace" font-size="9">zsh apps/api</text>
+      <text x="208" y="121" text-anchor="end" fill="#706860" font-family="ui-monospace, Menlo, monospace" font-size="8.5">shell</text>
+    </g>
+
+    <!-- Card 3: SELECTED WORKSPACE (#3e3936 elevated frosted + crisp hairline + 2px right focus bar!) -->
+    <g transform="translate(8, 258)">
+      <rect width="222" height="96" rx="7" fill="#3e3936" stroke="#6f6760" stroke-width="1"/>
+      <text x="14" y="21" fill="#b3a99f" font-family="ui-monospace, Menlo, monospace" font-size="9.5" font-weight="600">3</text>
+      <text x="26" y="21.5" fill="#f6efe7" font-family="-apple-system, SF Pro Text, sans-serif" font-size="11.5" font-weight="600">cmux-dark-trench</text>
+      <text x="20" y="33" fill="#9c9288" font-family="ui-monospace, Menlo, monospace" font-size="8.5">~/code/cmux-dark-trench · main</text>
+      <line x1="9" y1="40" x2="213" y2="40" stroke="#4f4944" stroke-width="0.8"/>
+
+      <!-- Focused surface row: clean 2px emerald vertical marker on right edge -->
+      <rect x="12" y="49" width="4" height="4" rx="1" fill="#34D399"/>
+      <text x="21" y="54" fill="#f3ece4" font-family="-apple-system, SF Pro Text, sans-serif" font-size="9.5" font-weight="500">Antigravity</text>
+      <text x="208" y="54" text-anchor="end" fill="#34D399" font-family="ui-monospace, Menlo, monospace" font-size="8.8" font-weight="600">ready · 3m</text>
+      <rect x="214" y="45" width="2" height="12" rx="1" fill="#34D399"/>
+
+      <rect x="12" y="65" width="4" height="4" rx="1" fill="#34D399"/>
+      <text x="21" y="70" fill="#cfc6bc" font-family="-apple-system, SF Pro Text, sans-serif" font-size="9.5">Antigravity</text>
+      <text x="208" y="70" text-anchor="end" fill="#34D399" font-family="ui-monospace, Menlo, monospace" font-size="8.8">ready · 54m</text>
+
+      <line x1="9" y1="77" x2="213" y2="77" stroke="#4b4540" stroke-width="0.7"/>
+      <rect x="12" y="84" width="4" height="4" rx="1" fill="#635c56"/>
+      <text x="21" y="89" fill="#998f86" font-family="ui-monospace, Menlo, monospace" font-size="9">zsh</text>
+      <text x="208" y="89" text-anchor="end" fill="#827870" font-family="ui-monospace, Menlo, monospace" font-size="8.5">shell</text>
+    </g>
+
+    <!-- Card 4: Blocked / Needs Approval (Ruby Red tint + "!" badge + "approve · 1m") -->
+    <g transform="translate(8, 362)">
+      <rect width="222" height="84" rx="7" fill="#382524" stroke="#783536" stroke-width="1"/>
+      <circle cx="16" cy="18" r="6.5" fill="#E5484D"/>
+      <text x="16" y="21.2" text-anchor="middle" fill="#ffffff" font-family="-apple-system, SF Pro Text, sans-serif" font-size="9" font-weight="700">!</text>
+      <text x="28" y="21.5" fill="#f0e4e3" font-family="-apple-system, SF Pro Text, sans-serif" font-size="11.5" font-weight="600">billing-worker</text>
+      <text x="20" y="33" fill="#9b7f7e" font-family="ui-monospace, Menlo, monospace" font-size="8.5">~/code/billing · feat/v2</text>
+      <line x1="9" y1="40" x2="213" y2="40" stroke="#4f3332" stroke-width="0.8"/>
+
+      <rect x="12" y="49" width="4" height="4" rx="1" fill="#E5484D"/>
+      <text x="21" y="54" fill="#eed8d8" font-family="-apple-system, SF Pro Text, sans-serif" font-size="9.5" font-weight="500">Approve SQL migration…</text>
+      <text x="208" y="54" text-anchor="end" fill="#E5484D" font-family="ui-monospace, Menlo, monospace" font-size="8.8" font-weight="600">approve · 1m</text>
+
+      <line x1="9" y1="62" x2="213" y2="62" stroke="#482f2e" stroke-width="0.7"/>
+      <rect x="12" y="69" width="4" height="4" rx="1" fill="#634d4c"/>
+      <text x="21" y="74" fill="#998281" font-family="ui-monospace, Menlo, monospace" font-size="9">zsh</text>
+      <text x="208" y="74" text-anchor="end" fill="#826c6b" font-family="ui-monospace, Menlo, monospace" font-size="8.5">shell</text>
+    </g>
+
+    <!-- Card 5: Dev server + idle agent (#302b28) -->
+    <g transform="translate(8, 454)">
+      <rect width="222" height="96" rx="7" fill="#302b28" stroke="#423c37" stroke-width="1"/>
+      <text x="14" y="21" fill="#82786f" font-family="ui-monospace, Menlo, monospace" font-size="9.5">5</text>
+      <text x="26" y="21.5" fill="#e6ddd3" font-family="-apple-system, SF Pro Text, sans-serif" font-size="11.5" font-weight="600">studio-web</text>
+      <text x="20" y="33" fill="#82786f" font-family="ui-monospace, Menlo, monospace" font-size="8.5">~/code/studio-web · main</text>
+      <line x1="9" y1="40" x2="213" y2="40" stroke="#3d3732" stroke-width="0.8"/>
+
+      <rect x="12" y="49" width="4" height="4" rx="1" fill="#34D399"/>
+      <text x="21" y="54" fill="#cfc5ba" font-family="-apple-system, SF Pro Text, sans-serif" font-size="9.5">Responsive grid tokens…</text>
+      <text x="208" y="54" text-anchor="end" fill="#34D399" font-family="ui-monospace, Menlo, monospace" font-size="8.8">ready · 2d</text>
+
+      <line x1="9" y1="62" x2="213" y2="62" stroke="#3a342f" stroke-width="0.7"/>
+      <rect x="12" y="69" width="4" height="4" rx="1" fill="#A78BFA"/>
+      <text x="21" y="74" fill="#d3c8dc" font-family="ui-monospace, Menlo, monospace" font-size="9">npm run dev</text>
+      <text x="208" y="74" text-anchor="end" fill="#A78BFA" font-family="ui-monospace, Menlo, monospace" font-size="8.8" font-weight="600">:5174</text>
+
+      <rect x="12" y="83" width="4" height="4" rx="1" fill="#544d47"/>
+      <text x="21" y="88" fill="#82786f" font-family="ui-monospace, Menlo, monospace" font-size="9">zsh</text>
+      <text x="208" y="88" text-anchor="end" fill="#706860" font-family="ui-monospace, Menlo, monospace" font-size="8.5">shell</text>
+    </g>
+
+    <!-- Card 6: Quiet workspace (#302b28) -->
+    <g transform="translate(8, 558)">
+      <rect width="222" height="82" rx="7" fill="#302b28" stroke="#423c37" stroke-width="1"/>
+      <text x="14" y="21" fill="#82786f" font-family="ui-monospace, Menlo, monospace" font-size="9.5">6</text>
+      <text x="26" y="21.5" fill="#dcd3c9" font-family="-apple-system, SF Pro Text, sans-serif" font-size="11.5" font-weight="600">docs-site</text>
+      <text x="20" y="33" fill="#82786f" font-family="ui-monospace, Menlo, monospace" font-size="8.5">~/code/docs · main</text>
+      <line x1="9" y1="40" x2="213" y2="40" stroke="#3d3732" stroke-width="0.8"/>
+
+      <rect x="12" y="49" width="4" height="4" rx="1" fill="#34D399"/>
+      <text x="21" y="54" fill="#c2b8ad" font-family="-apple-system, SF Pro Text, sans-serif" font-size="9.5">Antigravity</text>
+      <text x="208" y="54" text-anchor="end" fill="#34D399" font-family="ui-monospace, Menlo, monospace" font-size="8.8">ready · 3d</text>
+
+      <line x1="9" y1="61" x2="213" y2="61" stroke="#3a342f" stroke-width="0.7"/>
+      <rect x="12" y="68" width="4" height="4" rx="1" fill="#544d47"/>
+      <text x="21" y="73" fill="#82786f" font-family="ui-monospace, Menlo, monospace" font-size="9">make dev</text>
+      <text x="208" y="73" text-anchor="end" fill="#706860" font-family="ui-monospace, Menlo, monospace" font-size="8.5">shell</text>
+    </g>
+
+    <!-- Card 7: Bottom card filling sidebar cleanly -->
+    <g transform="translate(8, 648)">
+      <rect width="222" height="82" rx="7" fill="#302b28" stroke="#423c37" stroke-width="1"/>
+      <text x="14" y="21" fill="#82786f" font-family="ui-monospace, Menlo, monospace" font-size="9.5">7</text>
+      <text x="26" y="21.5" fill="#dcd3c9" font-family="-apple-system, SF Pro Text, sans-serif" font-size="11.5" font-weight="600">infra-scripts</text>
+      <text x="20" y="33" fill="#82786f" font-family="ui-monospace, Menlo, monospace" font-size="8.5">~/code/infra · main</text>
+      <line x1="9" y1="40" x2="213" y2="40" stroke="#3d3732" stroke-width="0.8"/>
+
+      <rect x="12" y="49" width="4" height="4" rx="1" fill="#34D399"/>
+      <text x="21" y="54" fill="#c2b8ad" font-family="-apple-system, SF Pro Text, sans-serif" font-size="9.5">Antigravity (resume)</text>
+      <text x="208" y="54" text-anchor="end" fill="#34D399" font-family="ui-monospace, Menlo, monospace" font-size="8.8">ready · 4d</text>
+
+      <line x1="9" y1="61" x2="213" y2="61" stroke="#3a342f" stroke-width="0.7"/>
+      <rect x="12" y="68" width="4" height="4" rx="1" fill="#544d47"/>
+      <text x="21" y="73" fill="#82786f" font-family="ui-monospace, Menlo, monospace" font-size="9">zsh</text>
+      <text x="208" y="73" text-anchor="end" fill="#706860" font-family="ui-monospace, Menlo, monospace" font-size="8.5">shell</text>
+    </g>
+
+    <!-- ===========================================================
+         CENTER PANE: FOCUSED ACTIVE SURFACE (#25201c, zero border box!)
+         Single tab -> tab bar auto-hidden (multiple-tabs)
+         Generous 24px X / 14px Y inner padding
+         x = 239 .. 951 (w=712)
+         =========================================================== -->
+    <rect x="239" y="0" width="712" height="720" fill="#25201c"/>
+
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#d8cdc0">
+      <text x="267" y="36" fill="#9a8d80">• Thought for 11s, 704 tokens</text>
+      <text x="267" y="64" fill="#ece2d6">Yes — you can package the entire setup cleanly as a small, shareable folder/repo.</text>
+
+      <text x="267" y="98" fill="#ece2d6" font-weight="600">Why it's 3 files (and why it packages cleanly)</text>
+      <text x="267" y="124" fill="#cfc3b6">cmux doesn't have a single-file export because your setup spans three native layers:</text>
+
+      <text x="267" y="156"><tspan fill="#ece2d6" font-weight="600">1. cmux native pack (cmux.pack.json)</tspan></text>
+      <text x="287" y="176" fill="#c7bbb0">Loaded via "packs": ["./packs/dark-trench"] in cmux.json — holds paneBorderColor,</text>
+      <text x="287" y="194" fill="#c7bbb0">activePaneBorderColor, tabBarVisibility, customSidebars, and settingPresets.</text>
+
+      <text x="267" y="222"><tspan fill="#ece2d6" font-weight="600">2. Ghostty include (ghostty-dark-trench.conf)</tspan></text>
+      <text x="287" y="242" fill="#c7bbb0">Included via config-file = ?... so anyone keeps their own font &amp; theme while getting</text>
+      <text x="287" y="260" fill="#c7bbb0">24/14 balanced margins and 0.72 dimming toward #0c0a08.</text>
+
+      <text x="267" y="288"><tspan fill="#ece2d6" font-weight="600">3. Custom sidebar (sidebars/flight-strips.js + agy-title.py)</tspan></text>
+      <text x="287" y="308" fill="#c7bbb0">Instrument Bay cards with live agent states, listening ports, and session titles.</text>
+
+      <text x="267" y="346" fill="#ece2d6" font-weight="600">Shareable package layout</text>
+      <g fill="#c3b7aa">
+        <text x="267" y="372">cmux-dark-trench/</text>
+        <text x="267" y="390">├── cmux.pack.json</text>
+        <text x="492" y="390" fill="#7e7266"># Native cmux config pack</text>
+        <text x="267" y="408">├── ghostty-dark-trench.conf</text>
+        <text x="492" y="408" fill="#7e7266"># Non-destructive Ghostty include</text>
+        <text x="267" y="426">├── sidebars/</text>
+        <text x="267" y="444">│   ├── flight-strips.js</text>
+        <text x="492" y="444" fill="#7e7266"># Instrument Bay custom sidebar</text>
+        <text x="267" y="462">│   └── agy-title.py</text>
+        <text x="492" y="462" fill="#7e7266"># Optional session-title helper</text>
+        <text x="267" y="480">├── install.sh</text>
+        <text x="492" y="480" fill="#7e7266"># Backs up configs, wires pack + reloads</text>
+        <text x="267" y="498">└── README.md</text>
+      </g>
+
+      <!-- Prompt bar -->
+      <rect x="267" y="532" width="656" height="28" rx="3" fill="#2c2621"/>
+      <text x="277" y="550" fill="#9a8d80">&gt; <tspan fill="#e2d7ca">sure let's package it as a repo, add a pretty readme</tspan></text>
+
+      <text x="267" y="586" fill="#9a8d80">• Ran 3 commands · Explored 2 files · Created 9 files</text>
+      <text x="267" y="614" fill="#a2c498">✓ Packaged and committed at ~/code/cmux-dark-trench</text>
+      <text x="267" y="642" fill="#c7bbb0">Run <tspan fill="#ece2d6">./install.sh</tspan> on any macOS machine with cmux to apply live.</text>
+
+      <line x1="267" y1="680" x2="923" y2="680" stroke="#3b342e" stroke-width="1"/>
+      <text x="267" y="698" fill="#e6dcd0">&gt; _</text>
+    </g>
+
+    <!-- ===========================================================
+         RIGHT COLUMN: TWO UNFOCUSED SURFACES (#1e1a17 — 0.72 dim!)
+         x = 952 .. 1280 (w=328)
          =========================================================== -->
 
-    <!-- PANE 1 (Top-Left, Unfocused, 3 tabs -> tab bar visible!) -->
-    <rect x="273" y="20" width="418" height="346" fill="#1d1815"/>
-    <!-- Tab bar (multiple-tabs visible) -->
-    <rect x="273" y="20" width="418" height="24" fill="#1d1815"/>
-    <line x1="273" y1="44" x2="691" y2="44" stroke="#26201c" stroke-width="1"/>
-    <rect x="281" y="24" width="44" height="16" rx="4" fill="#28221d"/>
-    <text x="291" y="35" fill="#bfb3a6" font-family="ui-monospace, Menlo, monospace" font-size="10">agy</text>
-    <text x="336" y="35" fill="#73665a" font-family="ui-monospace, Menlo, monospace" font-size="10">pytest -w</text>
-    <text x="406" y="35" fill="#73665a" font-family="ui-monospace, Menlo, monospace" font-size="10">git status</text>
-    <!-- Padded content (24px X, 14px Y) -->
-    <g font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#9a8e82">
-      <text x="297" y="72" fill="#a8987e">1. Pre-flight refraction pass (180ms → 1360ms)</text>
-      <text x="297" y="92">   • 5 shards lock into unified aperture</text>
-      <text x="297" y="110">   • Per-shard caustic filaments verified</text>
-      <text x="297" y="136" fill="#a8987e">Verification</text>
-      <text x="297" y="156">   • node --check extracted module: passed</text>
-      <text x="297" y="174">   • geometry lock-in check: 0 errors</text>
-      <text x="297" y="204" fill="#6f655c">Ready for preview (click logo to replay).</text>
-      <text x="297" y="236" fill="#7a8c76">• Ran (grep -n "hero-prism" index.html)</text>
-      <text x="297" y="254" fill="#9e7f63">• Edited 1 file (index.html)</text>
-      <line x1="297" y1="316" x2="667" y2="316" stroke="#332c26" stroke-width="1"/>
-      <text x="297" y="334" fill="#7e7266">&gt; working on intro motion...</text>
-      <line x1="297" y1="344" x2="667" y2="344" stroke="#332c26" stroke-width="1"/>
+    <!-- Top-Right Unfocused Shell (1 tab -> no tab bar!) -->
+    <rect x="952" y="0" width="328" height="292" fill="#1e1a17"/>
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.2" fill="#8f8377">
+      <text x="976" y="34">Last login: Sun Dec  6 08:19:40 on ttys019</text>
+      <text x="976" y="54">dev@macbook cmux-dark-trench % <tspan fill="#a3978a">./install.sh</tspan></text>
+      <text x="976" y="80" fill="#7c7166">Installing cmux-dark-trench...</text>
+      <text x="988" y="98" fill="#7c7166">pack     -&gt; ~/.config/cmux/packs/dark-trench</text>
+      <text x="988" y="116" fill="#7c7166">sidebar  -&gt; ~/.config/cmux/sidebars/</text>
+      <text x="988" y="134" fill="#7c7166">cmux     -&gt; wired into cmux.json</text>
+      <text x="988" y="152" fill="#7c7166">ghostty  -&gt; included in ghostty/config</text>
+      <text x="988" y="170" fill="#73906e">Reloaded cmux live!</text>
+      <text x="976" y="200">dev@macbook cmux-dark-trench % <tspan fill="#6c6259">▮</tspan></text>
     </g>
 
-    <!-- PANE 2 (Bottom-Left, Unfocused, 1 tab -> tab bar AUTO-HIDDEN!) -->
-    <rect x="273" y="367" width="418" height="285" fill="#1d1815"/>
-    <g font-family="ui-monospace, Menlo, monospace" font-size="10.5" fill="#988c80">
-      <text x="297" y="402" fill="#a8987e">Why 2 separate projects is better</text>
-      <text x="297" y="426">• Clean URLs &amp; domains per product</text>
-      <text x="297" y="446">• Small static bundle stays independent</text>
-      <text x="297" y="466">• Both deploy cleanly from one monorepo</text>
-      <text x="297" y="502" fill="#7a8c76">• Edited 1 file (.vercelignore)</text>
-      <text x="297" y="528">Added .vercelignore to exclude *.py and</text>
-      <text x="297" y="546">local cache files before deploy.</text>
-      <line x1="297" y1="604" x2="667" y2="604" stroke="#332c26" stroke-width="1"/>
-      <text x="297" y="622" fill="#6e6359">&gt; _</text>
-      <line x1="297" y1="632" x2="667" y2="632" stroke="#332c26" stroke-width="1"/>
+    <!-- Bottom-Right Unfocused Agent (2 tabs -> flat tab bar visible!) -->
+    <rect x="952" y="293" width="328" height="427" fill="#1e1a17"/>
+    <!-- Subtle native flat tab bar (only appears because 2 tabs are stacked) -->
+    <rect x="952" y="293" width="328" height="24" fill="#1e1a17"/>
+    <line x1="952" y1="317" x2="1280" y2="317" stroke="#28231f" stroke-width="1"/>
+    <rect x="960" y="297" width="84" height="16" rx="4" fill="#292420"/>
+    <text x="969" y="308" fill="#b8aca0" font-family="ui-monospace, Menlo, monospace" font-size="9.5">Antigravity</text>
+    <text x="1054" y="308" fill="#71665c" font-family="ui-monospace, Menlo, monospace" font-size="9.5">cmux.json</text>
+
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.2" fill="#918579">
+      <text x="976" y="348" fill="#9e8767">• Edited 2 files (flight-strips, agy-title)</text>
+      <text x="976" y="366" fill="#7e8f77">• Ran 4 commands (cmux sidebar reload)</text>
+      <text x="976" y="394" fill="#776c62">• Thought for 8s, 668 tokens</text>
+      <text x="976" y="422" fill="#a89d92" font-weight="600">Live session titles wired</text>
+      <text x="976" y="446">1. flight-strips resolves each agent's</text>
+      <text x="994" y="464">title from agent.title → tab.title →</text>
+      <text x="994" y="482">tab.latestPrompt → subagent fallback.</text>
+      <text x="976" y="510">2. Installed agy-title.py so agy publishes</text>
+      <text x="994" y="528">real conversation titles via OSC.</text>
+      <text x="976" y="562" fill="#8b7e72">"title": {</text>
+      <text x="988" y="580" fill="#8b7e72">"type": "command",</text>
+      <text x="988" y="598" fill="#8b7e72">"command": "~/.config/cmux/sidebars/</text>
+      <text x="1062" y="614" fill="#8b7e72">agy-title.py"</text>
+      <text x="976" y="632" fill="#8b7e72">}</text>
     </g>
 
-    <!-- PANE 3 (Top-Mid, Unfocused, 2 tabs -> tab bar visible!) -->
-    <rect x="692" y="20" width="286" height="296" fill="#1d1815"/>
-    <rect x="692" y="20" width="286" height="24" fill="#1d1815"/>
-    <line x1="692" y1="44" x2="978" y2="44" stroke="#26201c" stroke-width="1"/>
-    <rect x="700" y="24" width="66" height="16" rx="4" fill="#28221d"/>
-    <text x="709" y="35" fill="#bfb3a6" font-family="ui-monospace, Menlo, monospace" font-size="10">apps/api</text>
-    <text x="776" y="35" fill="#73665a" font-family="ui-monospace, Menlo, monospace" font-size="10">logs</text>
-    <g font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#7e8d77">
-      <text x="716" y="72">GET /api/health → 200 OK (93ms)</text>
-      <text x="716" y="90">GET /api/health → 200 OK (91ms)</text>
-      <text x="716" y="108">GET /api/health → 200 OK (95ms)</text>
-      <text x="716" y="126">GET /api/health → 200 OK (89ms)</text>
-      <text x="716" y="144">GET /api/health → 200 OK (94ms)</text>
-      <text x="716" y="162">GET /api/health → 200 OK (92ms)</text>
-      <text x="716" y="180">GET /api/health → 200 OK (90ms)</text>
-      <text x="716" y="198">GET /api/health → 200 OK (96ms)</text>
-      <text x="716" y="216">GET /api/health → 200 OK (93ms)</text>
-      <text x="716" y="244" fill="#9c8f82">^C Stopping dev server...</text>
-      <text x="716" y="264" fill="#8b7f74">dev@macbook api %</text>
-      <text x="716" y="282" fill="#8b7f74">dev@macbook api %</text>
-    </g>
-
-    <!-- PANE 4 (Top-Right, Unfocused, 1 tab -> tab bar AUTO-HIDDEN!) -->
-    <rect x="979" y="20" width="277" height="296" fill="#1d1815"/>
-    <g font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#7c8a75">
-      <text x="1003" y="56">::1 - "GET / HTTP/1.1" 200</text>
-      <text x="1003" y="74">::1 - "GET /logo.svg" 200</text>
-      <text x="1003" y="92">::1 - "GET /app.js" 304</text>
-      <text x="1003" y="110">::1 - "GET /styles.css" 304</text>
-      <text x="1003" y="128">::1 - "GET / HTTP/1.1" 200</text>
-      <text x="1003" y="146">::1 - "GET /runtime.wasm" 200</text>
-      <text x="1003" y="164">::1 - "GET /model.json" 200</text>
-      <text x="1003" y="182">::1 - "GET / HTTP/1.1" 200</text>
-      <text x="1003" y="200">::1 - "GET /logo.svg" 304</text>
-      <text x="1003" y="218">::1 - "GET /app.js" 200</text>
-      <text x="1003" y="236">::1 - "GET / HTTP/1.1" 200</text>
-      <text x="1003" y="254">::1 - "GET /styles.css" 304</text>
-    </g>
-
-    <!-- PANE 5 (Bottom-Right, FOCUSED — full crisp #25201c brightness, zero orange box!) -->
-    <rect x="692" y="317" width="564" height="335" fill="#25201c"/>
-    <!-- Tab bar (3 tabs -> visible!) -->
-    <rect x="692" y="317" width="564" height="24" fill="#25201c"/>
-    <line x1="692" y1="341" x2="1256" y2="341" stroke="#312b25" stroke-width="1"/>
-    <rect x="700" y="321" width="56" height="16" rx="4" fill="#332c26"/>
-    <text x="710" y="332" fill="#f0e6da" font-family="ui-monospace, Menlo, monospace" font-size="10">^ agy</text>
-    <text x="768" y="332" fill="#8f8274" font-family="ui-monospace, Menlo, monospace" font-size="10">cmux.json</text>
-    <text x="842" y="332" fill="#8f8274" font-family="ui-monospace, Menlo, monospace" font-size="10">scratch</text>
-    <!-- Padded crisp active content -->
-    <g font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#dcd0c2">
-      <text x="716" y="370" fill="#a8c99d">• Applied Dark Trench + Wide Margins (cmux reload-config)</text>
-      <text x="716" y="398" fill="#ece0d2" font-weight="600">Why 5 surfaces stay calm &amp; distinct</text>
-      <text x="716" y="422">• Deep #0b0908 trench cuts + 24px / 14px inner margins</text>
-      <text x="716" y="442">• Pure luminance focus (0.72 → #0c0a08) — zero orange box</text>
-      <text x="716" y="462">• tabBarVisibility: "multiple-tabs" flags stacked tabs</text>
-      <text x="716" y="492" fill="#b7a796">$ cmux config preset calm-luminance</text>
-      <text x="716" y="512" fill="#90b887">OK Reloaded config</text>
-      <text x="716" y="540" fill="#b7a796">$ cmux sidebar select flight-strips</text>
-      <text x="716" y="560" fill="#90b887">OK Selected custom sidebar: flight-strips</text>
-      <line x1="716" y1="604" x2="1232" y2="604" stroke="#453d35" stroke-width="1"/>
-      <text x="716" y="622" fill="#f2e8dc">&gt; _</text>
-      <line x1="716" y1="632" x2="1232" y2="632" stroke="#453d35" stroke-width="1"/>
-    </g>
-
-    <!-- DARK TRENCH 1px SPLIT DIVIDERS (#0b0908) -->
-    <line x1="691.5" y1="20" x2="691.5" y2="652" stroke="#0b0908" stroke-width="1.5"/>
-    <line x1="978.5" y1="20" x2="978.5" y2="317" stroke="#0b0908" stroke-width="1.5"/>
-    <line x1="273" y1="366.5" x2="691" y2="366.5" stroke="#0b0908" stroke-width="1.5"/>
-    <line x1="692" y1="316.5" x2="1256" y2="316.5" stroke="#0b0908" stroke-width="1.5"/>
+    <!-- ===========================================================
+         EXACT 1px DARK TRENCH DIVIDERS (#0b0908)
+         =========================================================== -->
+    <line x1="238.5" y1="0" x2="238.5" y2="720" stroke="#0b0908" stroke-width="1.5"/>
+    <line x1="951.5" y1="0" x2="951.5" y2="720" stroke="#0b0908" stroke-width="1.5"/>
+    <line x1="952" y1="292.5" x2="1280" y2="292.5" stroke="#0b0908" stroke-width="1.5"/>
   </g>
-
-  <!-- Subtle Caption Bar Below Window -->
-  <text x="28" y="680" fill="#8b7d70" font-family="-apple-system, SF Pro Text, sans-serif" font-size="12">
-    <tspan fill="#dfd3c4" font-weight="600">cmux-dark-trench</tspan>
-    <tspan>  ·  Flight Strips Instrument Bay sidebar  +  Dark Trench 1px seams, 24/14px margins &amp; pure luminance focus (100% native config)</tspan>
-  </text>
 </svg>
