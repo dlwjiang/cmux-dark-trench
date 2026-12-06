@@ -1,0 +1,45 @@
+{
+  "$schema": "https://raw.githubusercontent.com/manaflow-ai/cmux/main/web/data/cmux.schema.json",
+  "schemaVersion": 1,
+  "paneBorderColor": "#0b0908",
+  "activePaneBorderColor": null,
+  "app": {
+    "tabBarVisibility": "multiple-tabs",
+    "hideTabCloseButton": true
+  },
+  "surfaceTabBar": {
+    "fontSize": 11.5
+  },
+  "customSidebars": {
+    "beta": {
+      "enabled": true
+    },
+    "renderer": "inProcess"
+  },
+  "settingPresets": {
+    "calm-luminance": {
+      "paneBorderColor": "#0b0908",
+      "activePaneBorderColor": null,
+      "app": {
+        "tabBarVisibility": "multiple-tabs",
+        "hideTabCloseButton": true
+      }
+    },
+    "calm-stone-border": {
+      "paneBorderColor": "#3c342d",
+      "activePaneBorderColor": "#7c7063",
+      "app": {
+        "tabBarVisibility": "multiple-tabs",
+        "hideTabCloseButton": true
+      }
+    },
+    "calm-sage-border": {
+      "paneBorderColor": "#3c352f",
+      "activePaneBorderColor": "#5d7866",
+      "app": {
+        "tabBarVisibility": "multiple-tabs",
+        "hideTabCloseButton": true
+      }
+    }
+  }
+}
