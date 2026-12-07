@@ -59,6 +59,7 @@ exit 0
         env.pop("AGY_CMUX_OWNER_PID", None)
     env.pop("CMUX_ANTIGRAVITY_PID", None)
     env.pop("CMUX_ANTIGRAVITY_HOOKS_DISABLED", None)
+    env.pop("AGY_CMUX_BRIDGE_DISABLED", None)
     env.pop("AGY_STATUSLINE_NO_CMUX_CONFIRM", None)
     return env, log_path, cache_dir
 
@@ -337,8 +338,8 @@ def test_opt_outs_and_title_mode_have_no_side_effects() -> None:
         run_statusline(base_payload(pending=True), env, extra_args=["--no-cmux-confirm"])
         assert read_calls(log_path) == []
 
-        # CMUX_ANTIGRAVITY_HOOKS_DISABLED=1
-        env_dis = dict(env, CMUX_ANTIGRAVITY_HOOKS_DISABLED="1")
+        # AGY_CMUX_BRIDGE_DISABLED=1 disables bridge/statusline side effects
+        env_dis = dict(env, AGY_CMUX_BRIDGE_DISABLED="1")
         run_statusline(base_payload(pending=True), env_dis)
         assert read_calls(log_path) == []
 
@@ -347,6 +348,12 @@ def test_opt_outs_and_title_mode_have_no_side_effects() -> None:
         env_no_surf.pop("CMUX_SURFACE_ID", None)
         run_statusline(base_payload(pending=True), env_no_surf)
         assert read_calls(log_path) == []
+
+        # CMUX_ANTIGRAVITY_HOOKS_DISABLED=1 (used to silence duplicate cmux raw hooks)
+        # MUST NOT disable statusline confirmation bridging
+        env_raw_off = dict(env, CMUX_ANTIGRAVITY_HOOKS_DISABLED="1")
+        run_statusline(base_payload(pending=True), env_raw_off)
+        assert len(read_calls(log_path)) == 1
 
 
 def test_detached_async_worker_mode() -> None:
@@ -403,7 +410,7 @@ def test_render_never_blocks_when_dispatch_lock_held() -> None:
 
 def test_fail_closed_pid_never_enqueues_hooks() -> None:
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
-        env, log_path, _ = make_env(tmp, owner_pid=None)
+        env, log_path, _ = make_env(tmp, owner_pid="none")
         # No verified live agy PID -> MUST NOT call hooks enqueue
         run_statusline(base_payload(agent_state="idle", pending=True), env)
         assert read_calls(log_path) == [], read_calls(log_path)

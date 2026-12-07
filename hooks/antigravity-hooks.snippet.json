@@ -1,8 +1,22 @@
 {
   "flight-strips-bridge": {
+    "SessionStart": [
+      {
+        "command": "$HOME/.config/cmux/sidebars/agy-cmux-bridge.py session-start",
+        "timeout": 5,
+        "type": "command"
+      }
+    ],
     "PreInvocation": [
       {
         "command": "$HOME/.config/cmux/sidebars/agy-cmux-bridge.py pre-invocation",
+        "timeout": 5,
+        "type": "command"
+      }
+    ],
+    "Notification": [
+      {
+        "command": "$HOME/.config/cmux/sidebars/agy-cmux-bridge.py notification",
         "timeout": 5,
         "type": "command"
       }
@@ -34,6 +48,20 @@
     "Stop": [
       {
         "command": "$HOME/.config/cmux/sidebars/agy-cmux-bridge.py stop",
+        "timeout": 5,
+        "type": "command"
+      }
+    ],
+    "turn-completion": [
+      {
+        "command": "$HOME/.config/cmux/sidebars/agy-cmux-bridge.py stop",
+        "timeout": 5,
+        "type": "command"
+      }
+    ],
+    "SessionEnd": [
+      {
+        "command": "$HOME/.config/cmux/sidebars/agy-cmux-bridge.py session-end",
         "timeout": 5,
         "type": "command"
       }

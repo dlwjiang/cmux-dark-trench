@@ -663,23 +663,9 @@ function buildWorkspaceModel(w, index, now) {
     }
   }
 
-  // Prefer cmux's exact per-surface `tab.hasUnread` boolean; fall back to the
-  // most recently active idle agent only if `w.unread > 0` with no per-tab flag.
-  const hasPerSurfaceUnread = tabs.some((t) => !!(t && t.hasUnread));
-  let unreadHighlightAgent = null;
-  if (unread > 0 && !hasPerSurfaceUnread) {
-    let bestTs = -1;
-    const candidates = [...matchedAgentByTab.filter(Boolean), ...orphanActiveAgents];
-    for (const a of candidates) {
-      if (a.status === "idle") {
-        const ts = agentTimestamp(a);
-        if (ts >= bestTs) {
-          bestTs = ts;
-          unreadHighlightAgent = a;
-        }
-      }
-    }
-  }
+  // Only trust cmux's per-surface `tab.hasUnread` flag for row-level attention.
+  // Workspace-level `w.unread` without a per-surface flag badges the workspace
+  // card header instead of misattributing attention onto an unrelated idle pane.
 
   // Gather raw paired entries to compute the workspace's dominant project root.
   const pairedEntries = [];
@@ -710,7 +696,7 @@ function buildWorkspaceModel(w, index, now) {
     let status = "shell";
     if (rawStatus === "needs_input") status = "blocked";
     else if (rawStatus === "working") status = "work";
-    else if (hasAgent && rawStatus === "idle" && unread > 0 && (surfaceHasUnread || agent === unreadHighlightAgent)) status = "attn";
+    else if (hasAgent && rawStatus === "idle" && unread > 0 && surfaceHasUnread) status = "attn";
     else if (hasAgent && rawStatus === "idle") status = "idle";
     else if (hasAgent) status = "unknown";
     else if (sPorts.length > 0) status = "serving";

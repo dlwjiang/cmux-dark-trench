@@ -31,7 +31,7 @@ Usage: ./install.sh [options]
 
 Options:
   --no-sidebar      Install only the Dark Trench pane styling (skip flight-strips sidebar)
-  --with-agy-hooks  Wire sidebars/agy-cmux-bridge.py into ~/.gemini/config/hooks.json
+  --with-agy-hooks  Wire single-writer agy-cmux-bridge.py into ~/.gemini/config/hooks.json (+ ~/.zshrc)
   --with-zsh-ports  Source cmux-ports-password-mode.zsh from ~/.zshrc (fixes :port badges in Password mode)
   --uninstall       Remove pack references, Ghostty/zsh/hook wiring, and installed pack files
   -h, --help        Show this help message
@@ -94,7 +94,7 @@ PY
     echo "  Removed Ghostty include from ${GHOSTTY_CONFIG} (backup: ${GHOSTTY_CONFIG}.${TS}.bak)"
   fi
 
-  if [[ -f "$ZSHRC" ]] && grep -Fq "$ZSH_PORTS_HOOK" "$ZSHRC"; then
+  if [[ -f "$ZSHRC" ]] && (grep -Fq "$ZSH_PORTS_HOOK" "$ZSHRC" || grep -Fq "# cmux-dark-trench (single-writer Antigravity bridge)" "$ZSHRC"); then
     cp -p "$ZSHRC" "${ZSHRC}.${TS}.bak"
     python3 - "$ZSHRC" "$ZSH_PORTS_HOOK" <<'PY'
 import sys
@@ -103,10 +103,22 @@ from pathlib import Path
 p = Path(sys.argv[1])
 hook = sys.argv[2]
 lines = p.read_text(encoding="utf-8").splitlines()
-out = [l for l in lines if hook not in l and "# cmux-dark-trench (Password-mode" not in l]
+out = []
+skip_next_disabled = False
+for l in lines:
+    if "# cmux-dark-trench (single-writer Antigravity bridge)" in l:
+        skip_next_disabled = True
+        continue
+    if skip_next_disabled and l.strip() == "export CMUX_ANTIGRAVITY_HOOKS_DISABLED=1":
+        skip_next_disabled = False
+        continue
+    skip_next_disabled = False
+    if hook in l or "# cmux-dark-trench (Password-mode" in l:
+        continue
+    out.append(l)
 p.write_text("\n".join(out).rstrip("\n") + "\n", encoding="utf-8")
 PY
-    echo "  Removed zsh port-hook line from ${ZSHRC} (backup: ${ZSHRC}.${TS}.bak)"
+    echo "  Removed cmux-dark-trench shell lines from ${ZSHRC} (backup: ${ZSHRC}.${TS}.bak)"
   fi
 
   if [[ -f "$AGY_HOOKS_JSON" ]]; then
@@ -151,17 +163,21 @@ echo "  Installed pack -> ${PACK_DIR}"
 
 # 2. Copy custom sidebar & Antigravity helper files
 if [[ "$INSTALL_SIDEBAR" == "true" ]]; then
+  mkdir -p "${SIDEBAR_DIR}/lib"
   cp -p "${SCRIPT_DIR}/sidebars/flight-strips.js" "${SIDEBAR_DIR}/flight-strips.js"
+  cp -p "${SCRIPT_DIR}/sidebars/lib/bridge_fsm.py" "${SIDEBAR_DIR}/lib/bridge_fsm.py"
   cp -p "${SCRIPT_DIR}/sidebars/agy-cmux-bridge.py" "${SIDEBAR_DIR}/agy-cmux-bridge.py"
   cp -p "${SCRIPT_DIR}/sidebars/agy-title.py" "${SIDEBAR_DIR}/agy-title.py"
   cp -p "${SCRIPT_DIR}/sidebars/agy-statusline.py" "${SIDEBAR_DIR}/agy-statusline.py"
   chmod +x "${SIDEBAR_DIR}/agy-cmux-bridge.py" "${SIDEBAR_DIR}/agy-title.py" "${SIDEBAR_DIR}/agy-statusline.py"
-  echo "  Installed sidebar -> ${SIDEBAR_DIR}/flight-strips.js (+ agy-cmux-bridge.py, agy-title.py, agy-statusline.py)"
+  echo "  Installed sidebar -> ${SIDEBAR_DIR}/flight-strips.js (+ lib/bridge_fsm.py, agy-cmux-bridge.py, agy-title.py, agy-statusline.py)"
 elif [[ "$WITH_AGY_HOOKS" == "true" ]]; then
-  # Ensure the hook target exists even when --no-sidebar is combined with --with-agy-hooks.
+  # Ensure the hook target and its FSM library exist even when --no-sidebar is combined with --with-agy-hooks.
+  mkdir -p "${SIDEBAR_DIR}/lib"
+  cp -p "${SCRIPT_DIR}/sidebars/lib/bridge_fsm.py" "${SIDEBAR_DIR}/lib/bridge_fsm.py"
   cp -p "${SCRIPT_DIR}/sidebars/agy-cmux-bridge.py" "${SIDEBAR_DIR}/agy-cmux-bridge.py"
   chmod +x "${SIDEBAR_DIR}/agy-cmux-bridge.py"
-  echo "  Installed Antigravity bridge -> ${SIDEBAR_DIR}/agy-cmux-bridge.py"
+  echo "  Installed Antigravity bridge -> ${SIDEBAR_DIR}/agy-cmux-bridge.py (+ lib/bridge_fsm.py)"
 fi
 
 # 3. Wire pack into ~/.config/cmux/cmux.json (JSONC-safe, preserving comments & user config)
@@ -266,6 +282,7 @@ if hooks_path.exists():
 else:
     existing = {}
 
+existing.pop("cmux", None)
 existing["flight-strips-bridge"] = snippet["flight-strips-bridge"]
 fd, tmp_name = tempfile.mkstemp(prefix=".hooks-", suffix=".json", dir=str(hooks_path.parent))
 try:
@@ -278,8 +295,21 @@ except Exception:
     except Exception:
         pass
     raise
-print(f"  Wired flight-strips-bridge hooks into {hooks_path}")
+print(f"  Wired single-writer flight-strips-bridge hooks into {hooks_path} (removed duplicate 'cmux' entry if present)")
 PY
+  if [[ -f "$ZSHRC" ]]; then
+    if grep -Fq "CMUX_ANTIGRAVITY_HOOKS_DISABLED=1" "$ZSHRC"; then
+      echo "  ~/.zshrc already exports CMUX_ANTIGRAVITY_HOOKS_DISABLED=1."
+    else
+      cp -p "$ZSHRC" "${ZSHRC}.${TS}.bak"
+      echo "  Backed up ${ZSHRC} -> ${ZSHRC}.${TS}.bak"
+      printf '\n# cmux-dark-trench (single-writer Antigravity bridge — prevent cmux auto-reinjecting duplicate hooks)\nexport CMUX_ANTIGRAVITY_HOOKS_DISABLED=1\n' >> "$ZSHRC"
+      echo "  Exported CMUX_ANTIGRAVITY_HOOKS_DISABLED=1 in ${ZSHRC}"
+    fi
+  else
+    printf '# cmux-dark-trench (single-writer Antigravity bridge — prevent cmux auto-reinjecting duplicate hooks)\nexport CMUX_ANTIGRAVITY_HOOKS_DISABLED=1\n' > "$ZSHRC"
+    echo "  Created ${ZSHRC} with CMUX_ANTIGRAVITY_HOOKS_DISABLED=1"
+  fi
 fi
 
 # 6. Optional: wire Password-mode zsh port-detection bridge into ~/.zshrc

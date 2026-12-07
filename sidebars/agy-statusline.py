@@ -844,6 +844,9 @@ def _find_owning_agy_pid_via_ps() -> int | None:
 
 def _resolve_owner_pid(conv_id: str, obs: dict, state: dict) -> int | None:
     """Resolve verified live owning `agy` PID without repeated `ps` calls."""
+    explicit = os.environ.get("AGY_CMUX_OWNER_PID", "").strip().lower()
+    if explicit in ("0", "none"):
+        return None
     for env_name in ("AGY_CMUX_OWNER_PID", "CMUX_ANTIGRAVITY_PID"):
         raw = os.environ.get(env_name, "").strip()
         if raw.isdigit():
@@ -931,6 +934,7 @@ def _run_cmux(
     if not cmux_bin or not sock:
         return False
     env = os.environ.copy()
+    env.pop("CMUX_ANTIGRAVITY_HOOKS_DISABLED", None)
     env["CMUXTERM_CLI_RESPONSE_TIMEOUT_SEC"] = "1.0"
     if extra_env:
         env.update(extra_env)
@@ -1094,7 +1098,7 @@ def _idle_check_worker(surface_id: str) -> None:
     """Detached timer helper: waits for idle settle grace WITHOUT holding locks."""
     if not surface_id:
         return
-    if os.environ.get("CMUX_ANTIGRAVITY_HOOKS_DISABLED", "").strip() == "1":
+    if os.environ.get("AGY_CMUX_BRIDGE_DISABLED", "").strip() == "1":
         return
     if os.environ.get("AGY_STATUSLINE_NO_CMUX_CONFIRM", "").strip() == "1":
         return
@@ -1115,7 +1119,7 @@ def _sync_cmux_confirm_worker(surface_id: str) -> None:
     """Serialized worker that reconciles wait-free obs with cmux Ruby state."""
     if not surface_id:
         return
-    if os.environ.get("CMUX_ANTIGRAVITY_HOOKS_DISABLED", "").strip() == "1":
+    if os.environ.get("AGY_CMUX_BRIDGE_DISABLED", "").strip() == "1":
         return
     if os.environ.get("AGY_STATUSLINE_NO_CMUX_CONFIRM", "").strip() == "1":
         return
@@ -1480,7 +1484,7 @@ def sync_cmux_confirmation(payload: dict, payload_valid: bool) -> None:
     """Wait-free observer for agy's `tool_confirmation_pending` -> detached cmux worker."""
     if not payload_valid:
         return
-    if os.environ.get("CMUX_ANTIGRAVITY_HOOKS_DISABLED", "").strip() == "1":
+    if os.environ.get("AGY_CMUX_BRIDGE_DISABLED", "").strip() == "1":
         return
     if os.environ.get("AGY_STATUSLINE_NO_CMUX_CONFIRM", "").strip() == "1":
         return
