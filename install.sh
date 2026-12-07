@@ -30,9 +30,9 @@ for arg in "$@"; do
 Usage: ./install.sh [options]
 
 Options:
-  --no-sidebar      Install only the Dark Trench pane styling (skip flight-strips sidebar)
-  --with-agy-hooks  Wire single-writer agy-cmux-bridge.py into ~/.gemini/config/hooks.json (+ ~/.zshrc)
-  --with-zsh-ports  Source cmux-ports-password-mode.zsh from ~/.zshrc (fixes :port badges in Password mode)
+  --no-sidebar      Install only the Dark Trench pane styling (keep your current sidebar)
+  --with-agy-hooks  Fix Antigravity (agy) status badges & Ruby approve (~/.gemini/config/hooks.json + ~/.zshrc)
+  --with-zsh-ports  Fix purple :port badges when cmux Socket Control Mode is Password (~/.zshrc)
   --uninstall       Remove pack references, Ghostty/zsh/hook wiring, and installed pack files
   -h, --help        Show this help message
 USAGE
@@ -94,7 +94,7 @@ PY
     echo "  Removed Ghostty include from ${GHOSTTY_CONFIG} (backup: ${GHOSTTY_CONFIG}.${TS}.bak)"
   fi
 
-  if [[ -f "$ZSHRC" ]] && (grep -Fq "$ZSH_PORTS_HOOK" "$ZSHRC" || grep -Fq "# cmux-dark-trench (single-writer Antigravity bridge)" "$ZSHRC"); then
+  if [[ -f "$ZSHRC" ]] && (grep -Fq "$ZSH_PORTS_HOOK" "$ZSHRC" || grep -Fq "# cmux-dark-trench (single-writer Antigravity bridge" "$ZSHRC"); then
     cp -p "$ZSHRC" "${ZSHRC}.${TS}.bak"
     python3 - "$ZSHRC" "$ZSH_PORTS_HOOK" <<'PY'
 import sys
@@ -106,7 +106,7 @@ lines = p.read_text(encoding="utf-8").splitlines()
 out = []
 skip_next_disabled = False
 for l in lines:
-    if "# cmux-dark-trench (single-writer Antigravity bridge)" in l:
+    if "# cmux-dark-trench (single-writer Antigravity bridge" in l:
         skip_next_disabled = True
         continue
     if skip_next_disabled and l.strip() == "export CMUX_ANTIGRAVITY_HOOKS_DISABLED=1":
@@ -172,25 +172,26 @@ if [[ "$INSTALL_SIDEBAR" == "true" ]]; then
   chmod +x "${SIDEBAR_DIR}/agy-cmux-bridge.py" "${SIDEBAR_DIR}/agy-title.py" "${SIDEBAR_DIR}/agy-statusline.py"
   echo "  Installed sidebar -> ${SIDEBAR_DIR}/flight-strips.js (+ lib/bridge_fsm.py, agy-cmux-bridge.py, agy-title.py, agy-statusline.py)"
 elif [[ "$WITH_AGY_HOOKS" == "true" ]]; then
-  # Ensure the hook target and its FSM library exist even when --no-sidebar is combined with --with-agy-hooks.
+  # Ensure the hook target, statusline confirmation bridge, and FSM library exist even with --no-sidebar.
   mkdir -p "${SIDEBAR_DIR}/lib"
   cp -p "${SCRIPT_DIR}/sidebars/lib/bridge_fsm.py" "${SIDEBAR_DIR}/lib/bridge_fsm.py"
   cp -p "${SCRIPT_DIR}/sidebars/agy-cmux-bridge.py" "${SIDEBAR_DIR}/agy-cmux-bridge.py"
-  chmod +x "${SIDEBAR_DIR}/agy-cmux-bridge.py"
-  echo "  Installed Antigravity bridge -> ${SIDEBAR_DIR}/agy-cmux-bridge.py (+ lib/bridge_fsm.py)"
+  cp -p "${SCRIPT_DIR}/sidebars/agy-statusline.py" "${SIDEBAR_DIR}/agy-statusline.py"
+  chmod +x "${SIDEBAR_DIR}/agy-cmux-bridge.py" "${SIDEBAR_DIR}/agy-statusline.py"
+  echo "  Installed Antigravity bridge -> ${SIDEBAR_DIR}/agy-cmux-bridge.py (+ agy-statusline.py, lib/bridge_fsm.py)"
 fi
 
 # 3. Wire pack into ~/.config/cmux/cmux.json (JSONC-safe, preserving comments & user config)
-if [[ -f "$CMUX_JSON" ]]; then
-  cp -p "$CMUX_JSON" "${CMUX_JSON}.${TS}.bak"
-  echo "  Backed up ${CMUX_JSON} -> ${CMUX_JSON}.${TS}.bak"
-else
+if [[ ! -f "$CMUX_JSON" ]]; then
   cat > "$CMUX_JSON" <<'JSON'
 {
   "$schema": "https://raw.githubusercontent.com/manaflow-ai/cmux/main/web/data/cmux.schema.json",
   "schemaVersion": 1
 }
 JSON
+elif ! grep -Fq "\"${PACK_REL}\"" "$CMUX_JSON"; then
+  cp -p "$CMUX_JSON" "${CMUX_JSON}.${TS}.bak"
+  echo "  Backed up ${CMUX_JSON} -> ${CMUX_JSON}.${TS}.bak"
 fi
 
 python3 - "$CMUX_JSON" "$PACK_REL" <<'PY'
@@ -236,10 +237,7 @@ print(f"  Wired pack into {p}")
 PY
 
 # 4. Wire Ghostty include into ~/.config/ghostty/config
-if [[ -f "$GHOSTTY_CONFIG" ]]; then
-  cp -p "$GHOSTTY_CONFIG" "${GHOSTTY_CONFIG}.${TS}.bak"
-  echo "  Backed up ${GHOSTTY_CONFIG} -> ${GHOSTTY_CONFIG}.${TS}.bak"
-else
+if [[ ! -f "$GHOSTTY_CONFIG" ]]; then
   touch "$GHOSTTY_CONFIG"
 fi
 
@@ -247,6 +245,10 @@ INCLUDE_LINE="config-file = ?${GHOSTTY_INCLUDE}"
 if grep -Fq "$GHOSTTY_INCLUDE" "$GHOSTTY_CONFIG"; then
   echo "  Ghostty config already includes dark-trench."
 else
+  if [[ -s "$GHOSTTY_CONFIG" ]]; then
+    cp -p "$GHOSTTY_CONFIG" "${GHOSTTY_CONFIG}.${TS}.bak"
+    echo "  Backed up ${GHOSTTY_CONFIG} -> ${GHOSTTY_CONFIG}.${TS}.bak"
+  fi
   printf '\n# cmux-dark-trench (pane padding & calm unfocused dimming)\n%s\n' "$INCLUDE_LINE" >> "$GHOSTTY_CONFIG"
   echo "  Added Ghostty include -> ${GHOSTTY_CONFIG}"
 fi
@@ -314,18 +316,19 @@ fi
 
 # 6. Optional: wire Password-mode zsh port-detection bridge into ~/.zshrc
 if [[ "$WITH_ZSH_PORTS" == "true" ]]; then
-  if [[ -f "$ZSHRC" ]]; then
-    cp -p "$ZSHRC" "${ZSHRC}.${TS}.bak"
-    echo "  Backed up ${ZSHRC} -> ${ZSHRC}.${TS}.bak"
-  else
+  if [[ ! -f "$ZSHRC" ]]; then
     touch "$ZSHRC"
   fi
   ZSH_SOURCE_LINE="[[ -f \"${ZSH_PORTS_HOOK}\" ]] && source \"${ZSH_PORTS_HOOK}\""
   if grep -Fq "$ZSH_PORTS_HOOK" "$ZSHRC"; then
     echo "  ~/.zshrc already sources cmux-ports-password-mode.zsh."
   else
+    if [[ -s "$ZSHRC" ]]; then
+      cp -p "$ZSHRC" "${ZSHRC}.${TS}.bak"
+      echo "  Backed up ${ZSHRC} -> ${ZSHRC}.${TS}.bak"
+    fi
     printf '\n# cmux-dark-trench (Password-mode TTY & listening-port badge bridge)\n%s\n' "$ZSH_SOURCE_LINE" >> "$ZSHRC"
-    echo "  Added Password-mode port bridge -> ${ZSHRC} (run 'source ~/.zshrc' or open a new pane)"
+    echo "  Added Password-mode port bridge -> ${ZSHRC}"
   fi
 fi
 
@@ -349,6 +352,26 @@ fi
 
 echo ""
 echo "Installed cmux-dark-trench!"
+
+if [[ "$WITH_AGY_HOOKS" == "true" || "$WITH_ZSH_PORTS" == "true" ]]; then
+  echo ""
+  echo "Next steps:"
+  echo "  1. Open a new pane (or run 'source ~/.zshrc') so your updated ~/.zshrc takes effect."
+  if [[ "$WITH_AGY_HOOKS" == "true" ]]; then
+    echo "  2. In Antigravity CLI (agy), run this once to enable Ruby Red 'approve' & background-task self-healing"
+    echo "     (works immediately in already-running agy panes without restarting them):"
+    echo "       /statusline ~/.config/cmux/sidebars/agy-statusline.py"
+    LEGACY_STATUSLINE="${HOME}/.gemini/antigravity-cli/statusline.py"
+    if [[ -f "$LEGACY_STATUSLINE" && ! -L "$LEGACY_STATUSLINE" ]]; then
+      echo ""
+      echo "  Warning: Found a standalone ${LEGACY_STATUSLINE} copy."
+      echo "  If agy points to that file, symlink it so it stays in sync with cmux-dark-trench:"
+      echo "       ln -sf ~/.config/cmux/sidebars/agy-statusline.py ~/.gemini/antigravity-cli/statusline.py"
+    fi
+  fi
+fi
+
+echo ""
 echo "Try switching active-border presets anytime:"
 echo "  cmux config preset calm-luminance      # zero active border (default)"
 echo "  cmux config preset calm-stone-border   # 1px neutral warm stone"

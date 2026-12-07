@@ -22,20 +22,26 @@ When running 4–6 split panes in cmux (multiple coding agents alongside live de
 
 ## Quick Install
 
+> **Works with all coding agents** (Claude Code, Codex, Gemini, OpenCode, Antigravity, etc.). Dark Trench styling, the Flight Strips sidebar, and `--with-zsh-ports` are agent-agnostic; `--with-agy-hooks` adds extra Antigravity CLI (`agy`) lifecycle fixes.
+
 ```bash
 git clone https://github.com/dlwjiang/cmux-dark-trench.git
 cd cmux-dark-trench
 ./install.sh
 ```
 
-For the full setup (including Antigravity CLI lifecycle hooks and the zsh Password-mode port-badge fix):
+Add optional bridges depending on your setup:
 
 ```bash
+# If you use Relay / cmux Socket Password mode (fixes purple :port badges):
+./install.sh --with-zsh-ports
+
+# If you also use Antigravity CLI (agy) — fixes status badges & Ruby Red approve:
 ./install.sh --with-agy-hooks --with-zsh-ports
 ```
 
 What `./install.sh` does (safely and non-destructively):
-1. Creates timestamped `.bak` backups before touching any existing config file.
+1. Creates timestamped `.bak` backups before modifying any existing config file.
 2. Installs the native cmux config pack (`cmux.pack.json`), Ghostty include (`ghostty-dark-trench.conf`), and zsh Password-mode port bridge (`cmux-ports-password-mode.zsh`) into `~/.config/cmux/packs/dark-trench/`.
 3. Wires `"packs": ["./packs/dark-trench"]` into `~/.config/cmux/cmux.json` (preserving all your existing shortcuts, workspaces, and comments).
 4. Adds a single `config-file = ?...` include line to `~/.config/ghostty/config` (preserving your font, theme, and scroll settings).
@@ -43,8 +49,8 @@ What `./install.sh` does (safely and non-destructively):
 
 **Options:**
 ```bash
-./install.sh --with-agy-hooks   # Wire single-writer agy-cmux-bridge.py into ~/.gemini/config/hooks.json (+ CMUX_ANTIGRAVITY_HOOKS_DISABLED=1 in ~/.zshrc)
-./install.sh --with-zsh-ports   # Also source cmux-ports-password-mode.zsh from ~/.zshrc
+./install.sh --with-agy-hooks   # Fix Antigravity (agy) status badges & Ruby approve (~/.gemini/config/hooks.json + ~/.zshrc)
+./install.sh --with-zsh-ports   # Fix purple :port badges when cmux Socket Control Mode is Password (~/.zshrc)
 ./install.sh --no-sidebar       # Pane styling only (keep your current sidebar)
 ./install.sh --uninstall        # Cleanly remove pack reference, Ghostty/zsh/hook wiring, and reload
 ```
@@ -97,7 +103,7 @@ See [`docs/architecture-and-fsm.md`](docs/architecture-and-fsm.md) for the full 
 While running Flight Strips daily on `cmux` v0.65.x with multiple Antigravity (`agy`) agents and local dev servers, we hit several subtle `cmux` / hook edge cases. Every one of these is fixed in this repo without touching `cmux.app`:
 
 ### 1. Socket Control Mode = `Password` breaks purple `:port` badges (`tty=nil`, `ports=[]`)
-- **Symptom:** If you enable **Settings → Automation → Socket Control Mode = Password** (required for mobile phone relay), every new terminal shows grey `shell` instead of purple `:3000` / `:8765` even when a dev server is actively listening.
+- **Symptom:** If you enable **Settings → Automation → Socket Control Mode = Password** (required for mobile remotes like [Relay](https://github.com/dlwjiang/cmuxRelay)), every new terminal shows grey `shell` instead of purple `:3000` / `:8765` even when a dev server is actively listening.
 - **Root cause:** cmux's built-in zsh integration (`cmux-zsh-integration.zsh`) pipes `report_tty` and `ports_kick` to raw `/usr/bin/nc -U "$CMUX_SOCKET_PATH"` without authenticating. In Password mode, cmux returns `ERROR: Authentication required — send auth <password> first` and drops the message, so cmux never learns the pane's TTY (`tty=nil`) and skips port scanning (`ports=[]`).
 - **Fix included:** [`shell/cmux-ports-password-mode.zsh`](shell/cmux-ports-password-mode.zsh) (wire via `./install.sh --with-zsh-ports`). It uses cmux's bundled CLI (`$CMUX_BUNDLED_CLI_PATH rpc surface.report_tty` + `surface.ports_kick`) in the background, which authenticates automatically while keeping Password mode enabled.
 
@@ -108,8 +114,10 @@ While running Flight Strips daily on `cmux` v0.65.x with multiple Antigravity (`
 
 ### 3. Background tasks / subagents flipping `running` → `ready` prematurely (`fullyIdle: false`)
 - **Symptom:** When an Antigravity root agent launches a background subagent or async command and yields its turn, cmux receives `Stop` and immediately flips the row from amber `running` to green `ready` while work is still in flight.
-- **Root cause:** Antigravity's `Stop` hook fires on intermediate yields with `"fullyIdle": false` (and continuation `terminationReason`s like `NO_TOOL_CALL`, `EARLY_CONTINUE`, `CHAINED`, `INJECTED_RESPONSE`), which cmux's default raw hook treats as a finished turn.
-- **Fix included:** Single-writer gating via [`sidebars/agy-cmux-bridge.py`](sidebars/agy-cmux-bridge.py) + [`sidebars/lib/bridge_fsm.py`](sidebars/lib/bridge_fsm.py) (with `CMUX_ANTIGRAVITY_HOOKS_DISABLED=1` silencing cmux's duplicate raw hooks). Intermediate `Stop` events with explicit `"fullyIdle": false` plus a safe continuation allowlist are **suppressed before cmux ever sees them** (zero sleeps, zero detached workers, zero races). Omitted `fullyIdle`, `fullyIdle: true`, errors, `USER_CANCELED`, and terminal limits forward `stop` cleanly, while subagent hooks are strictly isolated.
+- **Root cause:** Antigravity's `Stop` hook fires on intermediate yields with `"fullyIdle": false` (and continuation `terminationReason`s like `NO_TOOL_CALL`, `EARLY_CONTINUE`, `CHAINED`, `INJECTED_RESPONSE`), which cmux's default raw hook treats as a finished turn. Additionally, because `cmux.app` is a macOS GUI app (and does not read `~/.zshrc`), restarts or pre-install panes without `CMUX_ANTIGRAVITY_HOOKS_DISABLED=1` can re-inject cmux's duplicate `"cmux"` hook into `~/.gemini/config/hooks.json`.
+- **Fix included:** Two-layer defense:
+  1. **Single-writer hook gating** via [`sidebars/agy-cmux-bridge.py`](sidebars/agy-cmux-bridge.py) + [`sidebars/lib/bridge_fsm.py`](sidebars/lib/bridge_fsm.py) (with `CMUX_ANTIGRAVITY_HOOKS_DISABLED=1` in `~/.zshrc` silencing cmux's duplicate raw hooks in all new shells). Intermediate `Stop` events with explicit `"fullyIdle": false` plus a safe continuation allowlist are **suppressed before cmux ever sees them**, while omitted `fullyIdle`, `fullyIdle: true`, errors, `USER_CANCELED`, and terminal limits forward `stop` cleanly and subagent hooks stay strictly isolated.
+  2. **Statusline background-task self-healing** via [`sidebars/agy-statusline.py`](sidebars/agy-statusline.py): whenever `agy` reports `task_count > 0` (and no Ruby confirmation or `ask_question` is open), a detached worker verifies cmux's session store and heals any duplicate/stale `Stop` back to working (`prompt-submit` + `mark-notification-read`) — even in already-running pre-install panes — then settles back to `stop` after the grace window if a task is silently cancelled (zero ghost `running`). Re-running `./install.sh --with-agy-hooks` also prunes any re-injected `"cmux"` block from `~/.gemini/config/hooks.json`.
 
 ### 4. Interactive questions (`ask_question`) and tool confirmations not triggering Ruby Red `approve`
 - **Symptom:** When Antigravity asks you a multiple-choice question via `ask_question` or waits on a tool confirmation prompt, the sidebar stays amber `running` instead of turning Ruby Red `approve`.
@@ -123,26 +131,30 @@ While running Flight Strips daily on `cmux` v0.65.x with multiple Antigravity (`
 
 ---
 
-## Optional Antigravity CLI Helpers
+## Antigravity CLI (`agy`) Setup
 
-### Antigravity Lifecycle Bridge (`agy-cmux-bridge.py`)
+### 1. Lifecycle Bridge & Tool-Confirmation Alerts (`agy-cmux-bridge.py`, `agy-statusline.py`)
 Run `./install.sh --with-agy-hooks`, which:
 1. Wires all 8 hooks from [`hooks/antigravity-hooks.snippet.json`](hooks/antigravity-hooks.snippet.json) into `~/.gemini/config/hooks.json` and removes any duplicate `"cmux"` block so `agy-cmux-bridge.py` is the single writer.
 2. Exports `CMUX_ANTIGRAVITY_HOOKS_DISABLED=1` in `~/.zshrc` so cmux's bundled `agy` wrapper will not re-inject duplicate hooks on future launches. (To temporarily disable the bridge itself, set `AGY_CMUX_BRIDGE_DISABLED=1`.)
 3. Logs 1 JSONL line per state transition to `~/.cache/cmux-agy/trace.jsonl` (auto-rotates at 256 KB; set `AGY_CMUX_BRIDGE_TRACE=0` to disable).
 
-### Real Session Titles & Custom Statusline (`agy-title.py`, `agy-statusline.py`)
-- `sidebars/agy-title.py` reads `agy`'s session-state JSON from stdin and outputs the active `conversation_title`.
-- `sidebars/agy-statusline.py` renders a TrueColor statusline with model family chip, effort pips, mode pills, git branch, 4-segment cwd path, context bar, quota, and cost.
+Then complete two quick one-time steps:
+1. **Restart existing panes** (or run `source ~/.zshrc`) so `CMUX_ANTIGRAVITY_HOOKS_DISABLED=1` is active before launching `agy`.
+2. **Enable the statusline bridge** by running this once inside `agy`:
+   ```text
+   /statusline ~/.config/cmux/sidebars/agy-statusline.py
+   ```
+   This renders a TrueColor statusline (model chip, effort pips, mode pills, git branch, cwd, context bar, quota, cost), powers **Ruby Red `approve`** when `agy` pauses for an interactive tool confirmation, **and** self-heals active background tasks (`task_count > 0`) even in already-running pre-install panes. *(If you previously had a standalone `~/.gemini/antigravity-cli/statusline.py` copy, replace it with a symlink or run `/statusline` above so updates from `./install.sh` always apply.)*
 
-Add to `~/.gemini/antigravity-cli/settings.json`:
+### 2. Optional: Real Session Titles (`agy-title.py`)
+`sidebars/agy-title.py` reads `agy`'s session-state JSON from stdin and outputs the active `conversation_title`. Add to `~/.gemini/antigravity-cli/settings.json`:
 ```json
 "title": {
   "type": "command",
   "command": "~/.config/cmux/sidebars/agy-title.py"
 }
 ```
-And in `agy`, run `/statusline ~/.config/cmux/sidebars/agy-statusline.py`.
 
 ---
 
@@ -158,7 +170,7 @@ cmux-dark-trench/
 │   │   └── bridge_fsm.py                # Pure, zero-I/O 5-state Surface FSM
 │   ├── agy-cmux-bridge.py               # Single-writer Antigravity lifecycle bridge + trace log
 │   ├── agy-title.py                     # Optional Antigravity CLI window-title helper
-│   └── agy-statusline.py                # Optional Antigravity CLI statusline + tool confirmation bridge
+│   └── agy-statusline.py                # Optional Antigravity CLI statusline + confirmation & bg-task bridge
 ├── shell/
 │   └── cmux-ports-password-mode.zsh     # Fixes TTY + :port badges when cmux Socket Control Mode = Password
 ├── hooks/
@@ -170,7 +182,7 @@ cmux-dark-trench/
 │   ├── test_flight_strips.mjs           # Exhaustive 576-config UI invariant suite (I6–I7)
 │   ├── verify_bridge.py                 # agy-cmux-bridge.py regression suite
 │   ├── test_bridge_fsm.py               # Exhaustive BFS model checker (I1–I5) + 5,000-step sim + CLI E2E
-│   └── verify_statusline.py             # agy-statusline.py tool confirmation regression suite
+│   └── verify_statusline.py             # agy-statusline.py confirmation & bg-task self-heal regression suite
 ├── assets/
 │   ├── preview.svg                      # Visual overview
 │   └── architecture-fsm.svg             # Before/After architecture, 5-state FSM, and reduction diagram

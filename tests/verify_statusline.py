@@ -47,6 +47,7 @@ exit 0
         "CMUX_SURFACE_ID": "surface:test-sl-1",
         "CMUX_WORKSPACE_ID": "ws:test-sl-1",
         "AGY_CMUX_BRIDGE_CACHE_DIR": cache_dir,
+        "AGY_CMUX_HOOK_SESSIONS_PATH": os.path.join(tmpdir, "hook-sessions.json"),
         "MOCK_FAIL_CMD": fail_cmd,
     })
     if sync_dispatch:
@@ -136,6 +137,12 @@ def write_stop_state(cache_dir: str, surface_id: str, obj: dict) -> None:
     path = os.path.join(cache_dir, f"stop-{safe}.json")
     with open(path, "w", encoding="utf-8") as f:
         json.dump(obj, f)
+
+
+def write_hook_sessions(env: dict, sessions: dict) -> None:
+    path = env["AGY_CMUX_HOOK_SESSIONS_PATH"]
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"sessions": sessions}, f)
 
 
 def test_steady_state_no_io() -> None:
@@ -687,6 +694,213 @@ def test_background_task_and_tool_use_stay_working_after_confirm_clear() -> None
             assert calls[0]["args"][-2:] == ["antigravity", "notification"], calls[0]
 
 
+def test_bg_task_heals_stopped_cmux_session_and_dedupes() -> None:
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        my_pid = str(os.getpid())
+        env, log_path, _ = make_env(tmp, owner_pid=my_pid)
+        write_hook_sessions(env, {
+            "conv-1": {
+                "sessionId": "conv-1",
+                "hookEventName": "Stop",
+                "agentLifecycle": "running",
+                "runtimeStatus": "needsInput",
+            },
+        })
+
+        # First redraw with active background task heals cmux: mark-notification-read + prompt-submit
+        run_statusline(base_payload(agent_state="idle", pending=None, task_count=1), env)
+        calls = read_calls(log_path)
+        assert len(calls) == 2, calls
+        assert "mark-notification-read" in calls[0]["args"], calls[0]
+        assert calls[1]["args"][-2:] == ["antigravity", "prompt-submit"], calls[1]
+        assert calls[1]["pid_env"] == my_pid, calls[1]
+        assert calls[1]["stdin"]["session_id"] == "conv-1", calls[1]
+
+        # cmux updates session store to PreInvocation; subsequent redraws emit ZERO calls
+        write_hook_sessions(env, {
+            "conv-1": {
+                "sessionId": "conv-1",
+                "hookEventName": "PreInvocation",
+                "agentLifecycle": "running",
+                "runtimeStatus": "running",
+            },
+        })
+        env_fast = dict(env, AGY_STATUSLINE_BG_CHECK_SECS="0")
+        for _ in range(4):
+            run_statusline(base_payload(agent_state="idle", pending=None, task_count=1), env_fast)
+        assert len(read_calls(log_path)) == 2
+
+
+def test_bg_task_already_working_or_ruby_in_cmux_emits_zero_calls() -> None:
+    for hook_ev in ("PreInvocation", "Notification"):
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            my_pid = str(os.getpid())
+            env, log_path, _ = make_env(tmp, owner_pid=my_pid)
+            write_hook_sessions(env, {
+                "conv-1": {
+                    "sessionId": "conv-1",
+                    "hookEventName": hook_ev,
+                    "agentLifecycle": "running",
+                    "runtimeStatus": "running",
+                },
+            })
+            run_statusline(base_payload(agent_state="idle", pending=None, task_count=1), env)
+            assert read_calls(log_path) == [], (hook_ev, read_calls(log_path))
+
+
+def test_bg_task_silent_cancel_settles_to_stop_after_grace() -> None:
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        my_pid = str(os.getpid())
+        env, log_path, _ = make_env(tmp, owner_pid=my_pid, sync_dispatch=False)
+        env["AGY_STATUSLINE_IDLE_SETTLE_SECS"] = "0.15"
+        write_hook_sessions(env, {
+            "conv-1": {
+                "sessionId": "conv-1",
+                "hookEventName": "Stop",
+                "agentLifecycle": "running",
+                "runtimeStatus": "running",
+            },
+        })
+
+        # Heal stopped session while task_count=1
+        run_statusline(base_payload(agent_state="idle", pending=None, task_count=1), env)
+        deadline = time.time() + 3.0
+        while time.time() < deadline and len(read_calls(log_path)) < 2:
+            time.sleep(0.03)
+        assert len(read_calls(log_path)) == 2, read_calls(log_path)
+
+        # User cancels task silently: task_count 1 -> 0, agent_state stays idle, no bridge Stop
+        write_hook_sessions(env, {
+            "conv-1": {
+                "sessionId": "conv-1",
+                "hookEventName": "PreInvocation",
+                "agentLifecycle": "running",
+                "runtimeStatus": "running",
+            },
+        })
+        run_statusline(base_payload(agent_state="idle", pending=None, task_count=0), env)
+        deadline = time.time() + 3.0
+        while time.time() < deadline and len(read_calls(log_path)) < 3:
+            time.sleep(0.04)
+        calls = read_calls(log_path)
+        assert len(calls) == 3, calls
+        assert calls[2]["args"][-2:] == ["antigravity", "stop"], calls[2]
+        assert calls[2]["stdin"]["session_id"] == "conv-1", calls[2]
+        assert calls[2]["pid_env"] == my_pid, calls[2]
+
+
+def test_bg_task_normal_wakeup_and_bridge_stop_skip_duplicate_calls() -> None:
+    # Case A: agy wakes up into active agent_state as task finishes -> zero extra calls
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        my_pid = str(os.getpid())
+        env, log_path, _ = make_env(tmp, owner_pid=my_pid)
+        env["AGY_STATUSLINE_IDLE_SETTLE_SECS"] = "0"
+        write_hook_sessions(env, {
+            "conv-1": {"sessionId": "conv-1", "hookEventName": "Stop"},
+        })
+        run_statusline(base_payload(agent_state="idle", pending=None, task_count=1), env)
+        assert len(read_calls(log_path)) == 2
+
+        run_statusline(base_payload(agent_state="running", pending=None, task_count=0), env)
+        run_statusline(base_payload(agent_state="idle", pending=None, task_count=0), env)
+        assert len(read_calls(log_path)) == 2, read_calls(log_path)
+
+    # Case B: bridge already emitted Stop after bg heal -> zero duplicate stop
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        my_pid = str(os.getpid())
+        env, log_path, cache_dir = make_env(tmp, owner_pid=my_pid)
+        env["AGY_STATUSLINE_IDLE_SETTLE_SECS"] = "0"
+        write_hook_sessions(env, {
+            "conv-1": {"sessionId": "conv-1", "hookEventName": "Stop"},
+        })
+        run_statusline(base_payload(agent_state="idle", pending=None, task_count=1), env)
+        assert len(read_calls(log_path)) == 2
+
+        write_stop_state(cache_dir, "surface:test-sl-1", {
+            "event": "Stop",
+            "convId": "conv-1",
+            "pendingAsks": {},
+            "ts": time.time() + 1.0,
+        })
+        run_statusline(base_payload(agent_state="idle", pending=None, task_count=0), env)
+        assert len(read_calls(log_path)) == 2, read_calls(log_path)
+
+
+def test_bg_task_respects_ruby_priority_and_conv_switch() -> None:
+    # Part A: Ruby confirmation wins over bg heal
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        my_pid = str(os.getpid())
+        env, log_path, _ = make_env(tmp, owner_pid=my_pid)
+        write_hook_sessions(env, {
+            "conv-1": {"sessionId": "conv-1", "hookEventName": "Stop"},
+        })
+        run_statusline(base_payload(agent_state="idle", pending=True, task_count=1), env)
+        calls = read_calls(log_path)
+        assert len(calls) == 1 and calls[0]["args"][-2:] == ["antigravity", "notification"], calls
+
+    # Part B: Open ask_question blocks bg heal
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        my_pid = str(os.getpid())
+        env, log_path, cache_dir = make_env(tmp, owner_pid=my_pid)
+        write_hook_sessions(env, {
+            "conv-1": {"sessionId": "conv-1", "hookEventName": "Stop"},
+        })
+        write_stop_state(cache_dir, "surface:test-sl-1", {
+            "event": "PreAsk",
+            "convId": "conv-1",
+            "pendingAsks": {"ask-1": {"convId": "conv-1", "rootConvId": "conv-1", "ts": time.time()}},
+            "ts": time.time(),
+        })
+        run_statusline(base_payload(agent_state="idle", pending=None, task_count=1), env)
+        assert read_calls(log_path) == [], read_calls(log_path)
+
+    # Part C: Conversation switch retires bg-asserted old conv via stop
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        my_pid = str(os.getpid())
+        env, log_path, _ = make_env(tmp, owner_pid=my_pid)
+        write_hook_sessions(env, {
+            "conv-old": {"sessionId": "conv-old", "hookEventName": "Stop"},
+        })
+        run_statusline(base_payload(session_id="conv-old", agent_state="idle", pending=None, task_count=1), env)
+        assert len(read_calls(log_path)) == 2
+
+        run_statusline(base_payload(session_id="conv-new", agent_state="idle", pending=None, task_count=0), env)
+        calls = read_calls(log_path)
+        assert len(calls) == 3, calls
+        assert calls[2]["args"][-2:] == ["antigravity", "stop"], calls[2]
+        assert calls[2]["stdin"]["session_id"] == "conv-old", calls[2]
+
+
+def test_bg_task_duplicate_stop_race_caught_by_bg_recheck() -> None:
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        my_pid = str(os.getpid())
+        env, log_path, _ = make_env(tmp, owner_pid=my_pid, sync_dispatch=False)
+        # cmux initially still shows PreInvocation when agent yields to background task
+        write_hook_sessions(env, {
+            "conv-1": {"sessionId": "conv-1", "hookEventName": "PreInvocation"},
+        })
+        run_statusline(base_payload(agent_state="running", pending=None, task_count=1), env)
+        time.sleep(0.15)
+        assert read_calls(log_path) == []
+
+        # Turn yields to idle while background task continues
+        run_statusline(base_payload(agent_state="idle", pending=None, task_count=1), env)
+        # 150ms later, simulate duplicate cmux Stop hook overwriting hook-sessions.json
+        # with NO further statusline redraws
+        time.sleep(0.15)
+        write_hook_sessions(env, {
+            "conv-1": {"sessionId": "conv-1", "hookEventName": "Stop"},
+        })
+
+        deadline = time.time() + 3.0
+        while time.time() < deadline and len(read_calls(log_path)) < 2:
+            time.sleep(0.05)
+        calls = read_calls(log_path)
+        assert len(calls) == 2, f"expected --cmux-bg-recheck to heal duplicate Stop: {calls}"
+        assert "mark-notification-read" in calls[0]["args"], calls[0]
+        assert calls[1]["args"][-2:] == ["antigravity", "prompt-submit"], calls[1]
+
+
 def main() -> None:
     tests = [
         test_steady_state_no_io,
@@ -709,6 +923,12 @@ def main() -> None:
         test_conv_switch_retains_failed_stop_and_never_substitutes_dead_pid,
         test_fast_clear_edge_while_raise_inflight_still_reconciles,
         test_background_task_and_tool_use_stay_working_after_confirm_clear,
+        test_bg_task_heals_stopped_cmux_session_and_dedupes,
+        test_bg_task_already_working_or_ruby_in_cmux_emits_zero_calls,
+        test_bg_task_silent_cancel_settles_to_stop_after_grace,
+        test_bg_task_normal_wakeup_and_bridge_stop_skip_duplicate_calls,
+        test_bg_task_respects_ruby_priority_and_conv_switch,
+        test_bg_task_duplicate_stop_race_caught_by_bg_recheck,
     ]
     for t in tests:
         t()

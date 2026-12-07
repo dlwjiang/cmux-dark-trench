@@ -714,6 +714,7 @@ def dispatch_event(mode: str, payload: dict) -> None:
             "mode": mode,
             "conv": (conv_for_checks or res.state.conv_id)[:8],
             "sub": subagent,
+            "rawOff": os.environ.get("CMUX_ANTIGRAVITY_HOOKS_DISABLED", "").strip() == "1",
             "in": trace_in,
             "before": prev_state.phase,
             "after": res.state.phase,
