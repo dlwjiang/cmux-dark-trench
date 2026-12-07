@@ -490,6 +490,68 @@ def test_dead_pid_heal_retries_after_failure():
         assert len(read_calls(log_path)) == 5
 
 
+def test_post_ask_and_stop_reassert_preserve_active_statusline_confirm():
+    """Active statusline tool confirmation hands off cleanly on post-ask and reasserts after Stop."""
+    with tempfile.TemporaryDirectory(dir="/tmp") as td:
+        my_pid = os.getpid()
+        env, log_path = make_env(td, owner_pid=str(my_pid))
+        cache_dir = env["AGY_CMUX_BRIDGE_CACHE_DIR"]
+        os.makedirs(cache_dir, exist_ok=True)
+        now = time.time()
+
+        # Case 1: Unapplied confirmation waiting behind an open ask_question (pre-ask -> obs.pending=True -> post-ask)
+        # post-ask must NOT clear or send prompt-submit; it promotes the pending confirmation to cmux.
+        with open(os.path.join(cache_dir, "statusline-obs-surface_test-1.json"), "w", encoding="utf-8") as f:
+            json.dump({"pending": True, "convId": "c1", "ownerPid": my_pid, "obsTs": now}, f)
+
+        run_bridge("post-ask", {
+            "conversationId": "c1",
+            "cwd": "/tmp",
+            "toolCall": {"id": "t1", "name": "ask_question"},
+        }, env)
+        cmds = [" ".join(c["args"][2:]) for c in read_calls(log_path)]
+        assert cmds == ["hooks enqueue antigravity notification"], cmds
+        assert not os.path.exists(os.path.join(cache_dir, "bridge-clobber-surface_test-1.json"))
+
+        # Case 2: Already applied confirmation -> post-ask preserves Ruby with 0 extra cmux calls
+        run_bridge("post-ask", {
+            "conversationId": "c1",
+            "cwd": "/tmp",
+            "toolCall": {"id": "t2", "name": "ask_question"},
+        }, env)
+        assert len(read_calls(log_path)) == 1
+
+        # Case 3: continuation Stop (`fullyIdle: false`) while confirmation is still open
+        # -> stop-reassert restores Ruby (`notification`), NOT `prompt-submit`!
+        run_bridge("stop", {
+            "conversationId": "c1",
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": False,
+            "cwd": "/tmp",
+        }, env)
+        calls = wait_for_calls(log_path, min_count=2, timeout=1.5)
+        cmds = [" ".join(c["args"][2:]) for c in calls]
+        assert cmds == [
+            "hooks enqueue antigravity notification",
+            "hooks enqueue antigravity notification",
+        ], cmds
+        assert not os.path.exists(os.path.join(cache_dir, "bridge-clobber-surface_test-1.json"))
+
+        # Case 4: Dead-PID or different-conversation stale obs is REJECTED (new session proceeds normally)
+        with open(os.path.join(cache_dir, "statusline-obs-surface_test-1.json"), "w", encoding="utf-8") as f:
+            json.dump({"pending": True, "convId": "c1", "ownerPid": 99999999, "obsTs": now}, f)
+        run_bridge("post-ask", {
+            "conversationId": "c1",
+            "cwd": "/tmp",
+            "toolCall": {"id": "t3", "name": "ask_question"},
+        }, env)
+        cmds = [" ".join(c["args"][2:]) for c in read_calls(log_path)]
+        assert cmds[2:] == [
+            "mark-notification-read --workspace ws:test-1 --surface surface:test-1",
+            "hooks enqueue antigravity prompt-submit",
+        ], cmds
+
+
 if __name__ == "__main__":
     for fn in [
         test_stop_reassert_cancelled_by_pre_ask,
@@ -503,6 +565,7 @@ if __name__ == "__main__":
         test_pid_healer_fails_closed_without_verified_agy_pid,
         test_dead_pid_resumed_session_heals_and_debounces,
         test_dead_pid_heal_retries_after_failure,
+        test_post_ask_and_stop_reassert_preserve_active_statusline_confirm,
     ]:
         fn()
         print(f"PASS: {fn.__name__}")

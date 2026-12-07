@@ -4,7 +4,8 @@
 Usage:
   statusline.py [--style chip|editorial|minimal] [--light]
                 [--no-path] [--max-path-segments 4] [--no-hint]
-                [--no-cost] [--no-quota] [--no-branch] [--no-sandbox] [--show-artifacts]
+                [--no-cost] [--no-quota] [--no-branch] [--no-sandbox]
+                [--show-artifacts] [--no-cmux-confirm]
   statusline.py --title
 """
 
@@ -13,9 +14,13 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import struct
+import subprocess
 import sys
+import tempfile
 import termios
+import time
 
 # --- ANSI TrueColor helpers -------------------------------------------------
 
@@ -657,6 +662,929 @@ def render_title(payload: dict) -> str:
     return f"{glyph} {tag}"
 
 
+# --- cmux tool-confirmation Ruby bridge (wait-free render, serialized worker) -
+
+ACTIVE_AGENT_STATES = {
+    "thinking",
+    "running",
+    "tool_call",
+    "working",
+    "streaming",
+    "generating",
+}
+
+AGY_PROCESS_NAMES = {
+    "agy",
+    "antigravity",
+    "agy-cli",
+    "antigravity-cli",
+}
+
+PENDING_ASK_TTL_SECS = 24 * 3600
+DEFAULT_IDLE_SETTLE_GRACE_SECS = 3.0
+RETRY_DISPATCH_BACKOFF_SECS = 1.5
+
+
+def _as_float(val: object, default: float = 0.0) -> float:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return float(val)
+    return default
+
+
+def _idle_settle_grace_secs() -> float:
+    raw = os.environ.get("AGY_STATUSLINE_IDLE_SETTLE_SECS", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if 0.0 <= val <= 30.0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_IDLE_SETTLE_GRACE_SECS
+
+
+def _cmux_cache_dir() -> str:
+    override = os.environ.get("AGY_CMUX_BRIDGE_CACHE_DIR", "").strip()
+    base = override or os.path.expanduser("~/.cache/cmux-agy")
+    try:
+        os.makedirs(base, mode=0o700, exist_ok=True)
+        return base
+    except Exception:
+        return ""
+
+
+def _safe_surface_key(surface_id: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", surface_id.strip())
+
+
+def _confirm_state_path(surface_id: str) -> str:
+    cache_dir = _cmux_cache_dir()
+    if not cache_dir or not surface_id:
+        return ""
+    return os.path.join(cache_dir, f"statusline-confirm-{_safe_surface_key(surface_id)}.json")
+
+
+def _confirm_obs_path(surface_id: str) -> str:
+    cache_dir = _cmux_cache_dir()
+    if not cache_dir or not surface_id:
+        return ""
+    return os.path.join(cache_dir, f"statusline-obs-{_safe_surface_key(surface_id)}.json")
+
+
+def _confirm_lock_path(surface_id: str, suffix: str = "dispatch.lock") -> str:
+    cache_dir = _cmux_cache_dir()
+    if not cache_dir or not surface_id:
+        return ""
+    return os.path.join(cache_dir, f"statusline-confirm-{_safe_surface_key(surface_id)}.{suffix}")
+
+
+def _stop_state_path(surface_id: str) -> str:
+    cache_dir = _cmux_cache_dir()
+    if not cache_dir or not surface_id:
+        return ""
+    return os.path.join(cache_dir, f"stop-{_safe_surface_key(surface_id)}.json")
+
+
+def _bridge_clobber_path(surface_id: str) -> str:
+    cache_dir = _cmux_cache_dir()
+    if not cache_dir or not surface_id:
+        return ""
+    return os.path.join(cache_dir, f"bridge-clobber-{_safe_surface_key(surface_id)}.json")
+
+
+def _read_json_file(path: str) -> dict:
+    if not path:
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_json_atomic(path: str, data: dict) -> bool:
+    if not path:
+        return False
+    parent = os.path.dirname(path)
+    tmp_path = ""
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=parent)
+        try:
+            os.fchmod(fd, 0o600)
+        except Exception:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp_path, path)
+        return True
+    except Exception:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
+        return False
+
+
+def _is_pid_alive(pid: object) -> bool:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _find_owning_agy_pid_via_ps() -> int | None:
+    """Resolve the live owning `agy` ancestor PID in a single `ps` call."""
+    try:
+        proc = subprocess.run(
+            ["/bin/ps", "-axo", "pid=,ppid=,comm="],
+            capture_output=True,
+            text=True,
+            timeout=0.25,
+            check=False,
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+
+    table: dict[int, tuple[int, str]] = {}
+    for line in proc.stdout.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) < 3 or not parts[0].isdigit() or not parts[1].isdigit():
+            continue
+        table[int(parts[0])] = (int(parts[1]), parts[2].strip())
+
+    cur_pid = os.getppid()
+    seen: set[int] = set()
+    for _ in range(12):
+        if cur_pid <= 1 or cur_pid in seen:
+            return None
+        seen.add(cur_pid)
+        entry = table.get(cur_pid)
+        if entry is None:
+            return None
+        ppid, comm = entry
+        base = os.path.basename(comm).lower()
+        if base in AGY_PROCESS_NAMES and _is_pid_alive(cur_pid):
+            return cur_pid
+        if ppid <= 1 or ppid == cur_pid:
+            return None
+        cur_pid = ppid
+    return None
+
+
+def _resolve_owner_pid(conv_id: str, obs: dict, state: dict) -> int | None:
+    """Resolve verified live owning `agy` PID without repeated `ps` calls."""
+    for env_name in ("AGY_CMUX_OWNER_PID", "CMUX_ANTIGRAVITY_PID"):
+        raw = os.environ.get(env_name, "").strip()
+        if raw.isdigit():
+            pid = int(raw)
+            if _is_pid_alive(pid):
+                return pid
+
+    for src in (obs, state):
+        if not isinstance(src, dict):
+            continue
+        cached_pid = src.get("ownerPid")
+        cached_conv = str(src.get("ownerConvId") or "").strip()
+        if conv_id and cached_conv and cached_conv != conv_id:
+            continue
+        if _is_pid_alive(cached_pid):
+            return int(cached_pid)
+
+    return _find_owning_agy_pid_via_ps()
+
+
+def _verified_worker_owner_pid(
+    obs: dict,
+    state: dict,
+    expected_conv: str = "",
+    strict_conv: bool = False,
+) -> int | None:
+    """Strictly fail-closed PID check for worker `hooks enqueue` calls.
+
+    Never falls back to unverified env or python3's own PID. When `strict_conv`
+    is True (e.g. retiring an abandoned conversation across a switch), only
+    accept a live PID recorded for that exact conversation so we never attribute
+    an old session's stop event to a brand-new `agy` process.
+    """
+    candidates: list[object] = []
+    for src in (state, obs):
+        if not isinstance(src, dict):
+            continue
+        cached_pid = src.get("ownerPid")
+        cached_conv = str(src.get("ownerConvId") or "").strip()
+        if expected_conv and cached_conv and cached_conv != expected_conv:
+            continue
+        if strict_conv and expected_conv and cached_conv != expected_conv:
+            continue
+        candidates.append(cached_pid)
+
+    if not strict_conv:
+        for env_name in ("AGY_CMUX_OWNER_PID", "CMUX_ANTIGRAVITY_PID"):
+            raw = os.environ.get(env_name, "").strip()
+            if raw.isdigit():
+                candidates.append(int(raw))
+
+    for pid in candidates:
+        if _is_pid_alive(pid):
+            return int(pid)
+    return None
+
+
+def _resolve_cmux_bin() -> str:
+    env_bin = os.environ.get("CMUX_BUNDLED_CLI_PATH", "").strip()
+    if env_bin and os.access(env_bin, os.X_OK):
+        return env_bin
+    app_bin = "/Applications/cmux.app/Contents/Resources/bin/cmux"
+    if os.access(app_bin, os.X_OK):
+        return app_bin
+    return shutil.which("cmux") or ""
+
+
+def _resolve_socket() -> str:
+    sock = os.environ.get("CMUX_SOCKET_PATH", "").strip()
+    if sock and os.path.exists(sock):
+        return sock
+    default_sock = os.path.expanduser("~/.local/state/cmux/cmux.sock")
+    if os.path.exists(default_sock):
+        return default_sock
+    return ""
+
+
+def _run_cmux(
+    args: list[str],
+    stdin_obj: dict | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> bool:
+    cmux_bin = _resolve_cmux_bin()
+    sock = _resolve_socket()
+    if not cmux_bin or not sock:
+        return False
+    env = os.environ.copy()
+    env["CMUXTERM_CLI_RESPONSE_TIMEOUT_SEC"] = "1.0"
+    if extra_env:
+        env.update(extra_env)
+    stdin_text = json.dumps(stdin_obj) if stdin_obj is not None else None
+    try:
+        proc = subprocess.run(
+            [cmux_bin, "--socket", sock, *args],
+            input=stdin_text,
+            text=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+            env=env,
+            check=False,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
+def _has_active_pending_asks(surface_id: str, now: float) -> bool:
+    """Return True if agy-cmux-bridge.py tracks an open ask_question on this surface."""
+    stop_state = _read_json_file(_stop_state_path(surface_id))
+    raw = stop_state.get("pendingAsks")
+    if isinstance(raw, dict):
+        for key, val in raw.items():
+            if not isinstance(key, str) or not key or not isinstance(val, dict):
+                continue
+            ts_f = _as_float(val.get("ts"))
+            if ts_f > 0 and (now - ts_f) > PENDING_ASK_TTL_SECS:
+                continue
+            return True
+        return False
+    if bool(stop_state.get("askPending")):
+        ts_f = _as_float(stop_state.get("ts"))
+        if ts_f <= 0 or (now - ts_f) <= PENDING_ASK_TTL_SECS:
+            return True
+    return False
+
+
+def _had_stop_or_end_since(surface_id: str, conv_id: str, since_ts: float) -> bool:
+    """Return True if agy-cmux-bridge recorded Stop or SessionEnd after since_ts."""
+    if since_ts <= 0:
+        return False
+    stop_state = _read_json_file(_stop_state_path(surface_id))
+    ev = str(stop_state.get("event") or "").strip()
+    if ev not in ("Stop", "SessionEnd"):
+        return False
+    rec_conv = str(stop_state.get("convId") or "").strip()
+    if conv_id and rec_conv and rec_conv != conv_id:
+        return False
+    return _as_float(stop_state.get("ts")) > since_ts
+
+
+def _bridge_clobber_ts(surface_id: str) -> float:
+    """Return latest timestamp when bridge emitted a cmux prompt-submit."""
+    clobber = _read_json_file(_bridge_clobber_path(surface_id))
+    stop_state = _read_json_file(_stop_state_path(surface_id))
+    return max(
+        _as_float(clobber.get("ts")),
+        _as_float(stop_state.get("cmuxPromptSubmitTs")),
+        _as_float(stop_state.get("reassertTs")),
+    )
+
+
+def _bridge_clobbered_since(surface_id: str, applied_at: float) -> bool:
+    """Return True if bridge emitted a cmux prompt-submit after our Ruby raise."""
+    if applied_at <= 0:
+        return False
+    return _bridge_clobber_ts(surface_id) > applied_at
+
+
+def _had_bridge_transition_since(surface_id: str, conv_id: str, since_ts: float) -> bool:
+    """Return True if cmux already received a lifecycle transition after since_ts."""
+    if since_ts <= 0:
+        return False
+    stop_state = _read_json_file(_stop_state_path(surface_id))
+    rec_conv = str(stop_state.get("convId") or "").strip()
+    same_conv = not (conv_id and rec_conv and rec_conv != conv_id)
+    if same_conv:
+        ev = str(stop_state.get("event") or "").strip()
+        if ev in ("Stop", "PreInvocation", "SessionEnd") and _as_float(stop_state.get("ts")) > since_ts:
+            return True
+        if _as_float(stop_state.get("cmuxPromptSubmitTs")) > since_ts:
+            return True
+        if _as_float(stop_state.get("reassertTs")) > since_ts:
+            return True
+    clobber = _read_json_file(_bridge_clobber_path(surface_id))
+    clob_conv = str(clobber.get("convId") or "").strip()
+    if not (conv_id and clob_conv and clob_conv != conv_id):
+        if _as_float(clobber.get("ts")) > since_ts:
+            return True
+    return False
+
+
+def _extract_conv_id(payload: dict) -> str:
+    for key in ("session_id", "conversation_id", "conversationId"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _extract_cwd(payload: dict) -> str:
+    ws = payload.get("workspace")
+    cur_dir = (ws.get("current_dir") if isinstance(ws, dict) else None) or payload.get("cwd")
+    if isinstance(cur_dir, str) and cur_dir.strip():
+        return cur_dir.strip()
+    try:
+        return os.getcwd()
+    except OSError:
+        return ""
+
+
+def _with_file_lock(lock_path: str):
+    """Open and exclusively lock `lock_path` (0o600); returns open file or None."""
+    if not lock_path:
+        return None
+    try:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        f = os.fdopen(fd, "r+", encoding="utf-8")
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        return f
+    except Exception:
+        return None
+
+
+def _release_file_lock(f) -> None:
+    if f is None:
+        return
+    try:
+        fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        pass
+    try:
+        f.close()
+    except Exception:
+        pass
+
+
+def _spawn_detached(flag: str, surface_id: str, owner_pid: int | None = None) -> None:
+    child_env = os.environ.copy()
+    if owner_pid is not None and _is_pid_alive(owner_pid):
+        child_env["CMUX_ANTIGRAVITY_PID"] = str(owner_pid)
+    else:
+        child_env.pop("CMUX_ANTIGRAVITY_PID", None)
+    try:
+        subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), flag, surface_id],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=child_env,
+            start_new_session=True,
+        )
+    except Exception:
+        pass
+
+
+def _idle_check_worker(surface_id: str) -> None:
+    """Detached timer helper: waits for idle settle grace WITHOUT holding locks."""
+    if not surface_id:
+        return
+    if os.environ.get("CMUX_ANTIGRAVITY_HOOKS_DISABLED", "").strip() == "1":
+        return
+    if os.environ.get("AGY_STATUSLINE_NO_CMUX_CONFIRM", "").strip() == "1":
+        return
+
+    state = _read_json_file(_confirm_state_path(surface_id))
+    if not state.get("needSettle"):
+        return
+    cleared_at = _as_float(state.get("clearedAt"))
+    grace = _idle_settle_grace_secs()
+    if cleared_at > 0:
+        remaining = grace - (time.time() - cleared_at)
+        if remaining > 0:
+            time.sleep(min(remaining + 0.05, 31.0))
+    _sync_cmux_confirm_worker(surface_id)
+
+
+def _sync_cmux_confirm_worker(surface_id: str) -> None:
+    """Serialized worker that reconciles wait-free obs with cmux Ruby state."""
+    if not surface_id:
+        return
+    if os.environ.get("CMUX_ANTIGRAVITY_HOOKS_DISABLED", "").strip() == "1":
+        return
+    if os.environ.get("AGY_STATUSLINE_NO_CMUX_CONFIRM", "").strip() == "1":
+        return
+
+    workspace_id = os.environ.get("CMUX_WORKSPACE_ID", "").strip()
+    obs_path = _confirm_obs_path(surface_id)
+    state_path = _confirm_state_path(surface_id)
+    dispatch_lock = _with_file_lock(_confirm_lock_path(surface_id, "dispatch.lock"))
+    if dispatch_lock is None:
+        return
+
+    try:
+        # Run up to 4 reconciliation passes in case `obs` changes while an RPC runs.
+        for _ in range(4):
+            obs = _read_json_file(obs_path)
+            state = _read_json_file(state_path)
+            if not obs and not state:
+                return
+
+            now = time.time()
+            desired = bool(obs.get("pending")) if obs else False
+            obs_conv = str(obs.get("convId") or "").strip()
+            obs_cwd = str(obs.get("cwd") or "").strip()
+            agent_state = str(obs.get("agentState") or "").strip().lower()
+            is_active = agent_state in ACTIVE_AGENT_STATES
+            obs_ts = _as_float(obs.get("obsTs"))
+
+            applied = bool(state.get("appliedPending"))
+            applied_conv = str(state.get("appliedConvId") or "").strip()
+            applied_at = _as_float(state.get("appliedAt"))
+            need_mark_read = bool(state.get("needMarkRead"))
+            need_settle = bool(state.get("needSettle"))
+            settle_conv = str(state.get("settleConvId") or applied_conv or obs_conv).strip()
+            cleared_at = _as_float(state.get("clearedAt"))
+            active_old_conv = applied_conv or settle_conv
+            conv_switched = bool(
+                obs_conv
+                and active_old_conv
+                and obs_conv != active_old_conv
+                and (applied or need_mark_read or need_settle)
+            )
+
+            # Branch 0: Conversation switched while old conv still owns Ruby/settle state.
+            # Retire the OLD conversation cleanly (and retain retry flags if either RPC
+            # fails) so cmux/flight-strips cannot keep picking the abandoned Ruby record.
+            if conv_switched:
+                if _has_active_pending_asks(surface_id, now):
+                    state = dict(state)
+                    state.update({
+                        "appliedPending": False,
+                        "appliedConvId": obs_conv,
+                        "needMarkRead": False,
+                        "needSettle": False,
+                        "settleConvId": "",
+                        "idleCheckScheduledFor": 0.0,
+                        "ts": time.time(),
+                    })
+                    _write_json_atomic(state_path, state)
+                    continue
+
+                rem_mark_read = bool(workspace_id) and (applied or need_mark_read)
+                if rem_mark_read:
+                    if _run_cmux([
+                        "mark-notification-read",
+                        "--workspace", workspace_id,
+                        "--surface", surface_id,
+                    ]):
+                        rem_mark_read = False
+
+                # Strict conversation-scoped PID check: only emit stop for old conv
+                # if its own verified process generation is still alive (e.g. /new or
+                # /resume inside the same agy). If the old agy exited, do NOT attribute
+                # its stop event to the new agy process's PID.
+                old_pid = _verified_worker_owner_pid(
+                    obs, state, expected_conv=active_old_conv, strict_conv=True,
+                )
+                rem_stop = (
+                    (applied or need_settle)
+                    and old_pid is not None
+                    and not _had_stop_or_end_since(surface_id, active_old_conv, applied_at)
+                )
+                if rem_stop:
+                    stop_payload = {
+                        "conversationId": active_old_conv,
+                        "session_id": active_old_conv,
+                        "cwd": str(state.get("cwd") or obs_cwd or ""),
+                        "hookEventName": "Stop",
+                        "hook_event_name": "Stop",
+                    }
+                    if _run_cmux(
+                        ["hooks", "enqueue", "antigravity", "stop"],
+                        stdin_obj=stop_payload,
+                        extra_env={"CMUX_ANTIGRAVITY_PID": str(old_pid)},
+                    ):
+                        rem_stop = False
+
+                state = dict(state)
+                if rem_mark_read or rem_stop:
+                    state.update({
+                        "appliedPending": False,
+                        "appliedConvId": active_old_conv,
+                        "needMarkRead": rem_mark_read,
+                        "needSettle": rem_stop,
+                        "settleConvId": active_old_conv if rem_stop else "",
+                        "idleCheckScheduledFor": 0.0,
+                        "ts": time.time(),
+                    })
+                    _write_json_atomic(state_path, state)
+                    return
+
+                state.update({
+                    "appliedPending": False,
+                    "appliedConvId": obs_conv,
+                    "needMarkRead": False,
+                    "needSettle": False,
+                    "settleConvId": "",
+                    "idleCheckScheduledFor": 0.0,
+                    "ts": time.time(),
+                })
+                _write_json_atomic(state_path, state)
+                continue
+
+            # Branch 1: Raise Ruby (`needs_input`)
+            if desired:
+                clobbered = applied and _bridge_clobbered_since(surface_id, applied_at)
+                if applied and not clobbered:
+                    if need_mark_read or need_settle:
+                        state = dict(state)
+                        state["needMarkRead"] = False
+                        state["needSettle"] = False
+                        state["settleConvId"] = ""
+                        state["ts"] = now
+                        _write_json_atomic(state_path, state)
+                    return
+
+                if not obs_conv:
+                    return
+                if _has_active_pending_asks(surface_id, now):
+                    # agy-cmux-bridge.py owns Ruby for an open ask_question.
+                    return
+                if _had_stop_or_end_since(surface_id, obs_conv, obs_ts):
+                    # Stop/SessionEnd already landed after this pending frame.
+                    return
+                owner_pid = _verified_worker_owner_pid(obs, state, expected_conv=obs_conv)
+                if owner_pid is None:
+                    # Fail closed: never enqueue hooks without a verified live `agy` PID.
+                    return
+
+                notif = {
+                    "conversationId": obs_conv,
+                    "session_id": obs_conv,
+                    "cwd": obs_cwd or str(state.get("cwd") or ""),
+                    "hookEventName": "Notification",
+                    "hook_event_name": "Notification",
+                    "notification_type": "permission_prompt",
+                    "notificationType": "permission_prompt",
+                    "message": "Tool confirmation pending",
+                }
+                ok = _run_cmux(
+                    ["hooks", "enqueue", "antigravity", "notification"],
+                    stdin_obj=notif,
+                    extra_env={"CMUX_ANTIGRAVITY_PID": str(owner_pid)},
+                )
+                if not ok:
+                    return
+
+                applied_now = max(time.time(), _bridge_clobber_ts(surface_id))
+                state = dict(state)
+                state.update({
+                    "appliedPending": True,
+                    "appliedConvId": obs_conv,
+                    "appliedAt": applied_now,
+                    "cwd": obs_cwd or str(state.get("cwd") or ""),
+                    "ownerPid": owner_pid,
+                    "ownerConvId": obs_conv,
+                    "needMarkRead": False,
+                    "needSettle": False,
+                    "settleConvId": "",
+                    "idleCheckScheduledFor": 0.0,
+                    "ts": applied_now,
+                })
+                _write_json_atomic(state_path, state)
+                continue
+
+            # Branch 2: Clear / Settle Ruby (`desired is False`)
+            if not (applied or need_mark_read or need_settle):
+                return
+
+            if _has_active_pending_asks(surface_id, now):
+                # Hand Ruby ownership back to open ask_question without clearing cmux.
+                state = dict(state)
+                state.update({
+                    "appliedPending": False,
+                    "needMarkRead": False,
+                    "needSettle": False,
+                    "settleConvId": "",
+                    "idleCheckScheduledFor": 0.0,
+                    "ts": now,
+                })
+                _write_json_atomic(state_path, state)
+                return
+
+            if applied:
+                state = dict(state)
+                state.update({
+                    "appliedPending": False,
+                    "needMarkRead": bool(workspace_id),
+                    "needSettle": True,
+                    "settleConvId": applied_conv or obs_conv,
+                    "clearedAt": now,
+                    "idleCheckScheduledFor": 0.0,
+                    "ts": now,
+                })
+                _write_json_atomic(state_path, state)
+                applied = False
+                need_mark_read = bool(workspace_id)
+                need_settle = True
+                settle_conv = str(state["settleConvId"])
+                cleared_at = now
+
+            if need_mark_read:
+                if not workspace_id:
+                    need_mark_read = False
+                    state = dict(state)
+                    state["needMarkRead"] = False
+                    state["ts"] = time.time()
+                    _write_json_atomic(state_path, state)
+                else:
+                    ok_mr = _run_cmux([
+                        "mark-notification-read",
+                        "--workspace", workspace_id,
+                        "--surface", surface_id,
+                    ])
+                    if ok_mr:
+                        need_mark_read = False
+                        state = dict(state)
+                        state["needMarkRead"] = False
+                        state["ts"] = time.time()
+                        _write_json_atomic(state_path, state)
+
+            if need_settle:
+                # Re-read the freshest wait-free observation right before mutating cmux
+                # so a rapid `pending -> running -> idle` sequence never sends a stale
+                # `prompt-submit`.
+                fresh_obs = _read_json_file(obs_path)
+                if fresh_obs:
+                    fresh_conv = str(fresh_obs.get("convId") or "").strip()
+                    if fresh_conv and settle_conv and fresh_conv != settle_conv:
+                        # Conversation switched while mark-notification-read was in flight;
+                        # restart reconciliation so Branch 0 retires `settle_conv` cleanly.
+                        continue
+                    if bool(fresh_obs.get("pending")):
+                        state = dict(state)
+                        state["needSettle"] = False
+                        state["ts"] = time.time()
+                        _write_json_atomic(state_path, state)
+                        continue
+                    agent_state = str(fresh_obs.get("agentState") or "").strip().lower()
+                    is_active = agent_state in ACTIVE_AGENT_STATES
+                    obs_cwd = str(fresh_obs.get("cwd") or obs_cwd).strip()
+                    obs = fresh_obs
+
+                if _has_active_pending_asks(surface_id, time.time()):
+                    state = dict(state)
+                    state["needSettle"] = False
+                    state["ts"] = time.time()
+                    _write_json_atomic(state_path, state)
+                    return
+
+                if not settle_conv or _had_bridge_transition_since(surface_id, settle_conv, applied_at):
+                    state = dict(state)
+                    state["needSettle"] = False
+                    state["settleConvId"] = ""
+                    state["idleCheckScheduledFor"] = 0.0
+                    state["ts"] = time.time()
+                    _write_json_atomic(state_path, state)
+                    return
+
+                if is_active:
+                    owner_pid = _verified_worker_owner_pid(obs, state, expected_conv=settle_conv)
+                    if owner_pid is None:
+                        state = dict(state)
+                        state["needSettle"] = False
+                        state["ts"] = time.time()
+                        _write_json_atomic(state_path, state)
+                        return
+
+                    resume = {
+                        "conversationId": settle_conv,
+                        "session_id": settle_conv,
+                        "cwd": obs_cwd or str(state.get("cwd") or ""),
+                        "hookEventName": "PreInvocation",
+                        "hook_event_name": "PreInvocation",
+                    }
+                    ok_ps = _run_cmux(
+                        ["hooks", "enqueue", "antigravity", "prompt-submit"],
+                        stdin_obj=resume,
+                        extra_env={"CMUX_ANTIGRAVITY_PID": str(owner_pid)},
+                    )
+                    if ok_ps:
+                        state = dict(state)
+                        state["needSettle"] = False
+                        state["settleConvId"] = ""
+                        state["idleCheckScheduledFor"] = 0.0
+                        state["ts"] = time.time()
+                        _write_json_atomic(state_path, state)
+                    return
+
+                # Non-active / idle after clear: wait for the brief grace window so a
+                # lagging `thinking`/`running` redraw or `Stop` hook can settle naturally;
+                # if neither arrives, settle `needs_input -> idle` via `stop`.
+                grace = _idle_settle_grace_secs()
+                elapsed = (time.time() - cleared_at) if cleared_at > 0 else grace
+                if elapsed < grace:
+                    if (
+                        os.environ.get("AGY_STATUSLINE_SYNC_DISPATCH", "").strip() != "1"
+                        and _as_float(state.get("idleCheckScheduledFor")) != cleared_at
+                    ):
+                        state = dict(state)
+                        state["idleCheckScheduledFor"] = cleared_at
+                        state["ts"] = time.time()
+                        _write_json_atomic(state_path, state)
+                        owner_pid = _verified_worker_owner_pid(obs, state, expected_conv=settle_conv)
+                        _spawn_detached("--cmux-idle-check", surface_id, owner_pid=owner_pid)
+                    return
+
+                owner_pid = _verified_worker_owner_pid(obs, state, expected_conv=settle_conv)
+                if owner_pid is None:
+                    state = dict(state)
+                    state["needSettle"] = False
+                    state["ts"] = time.time()
+                    _write_json_atomic(state_path, state)
+                    return
+
+                stop_payload = {
+                    "conversationId": settle_conv,
+                    "session_id": settle_conv,
+                    "cwd": obs_cwd or str(state.get("cwd") or ""),
+                    "hookEventName": "Stop",
+                    "hook_event_name": "Stop",
+                }
+                ok_stop = _run_cmux(
+                    ["hooks", "enqueue", "antigravity", "stop"],
+                    stdin_obj=stop_payload,
+                    extra_env={"CMUX_ANTIGRAVITY_PID": str(owner_pid)},
+                )
+                if ok_stop:
+                    state = dict(state)
+                    state["needSettle"] = False
+                    state["settleConvId"] = ""
+                    state["idleCheckScheduledFor"] = 0.0
+                    state["ts"] = time.time()
+                    _write_json_atomic(state_path, state)
+                return
+
+            return
+    finally:
+        _release_file_lock(dispatch_lock)
+
+
+def sync_cmux_confirmation(payload: dict, payload_valid: bool) -> None:
+    """Wait-free observer for agy's `tool_confirmation_pending` -> detached cmux worker."""
+    if not payload_valid:
+        return
+    if os.environ.get("CMUX_ANTIGRAVITY_HOOKS_DISABLED", "").strip() == "1":
+        return
+    if os.environ.get("AGY_STATUSLINE_NO_CMUX_CONFIRM", "").strip() == "1":
+        return
+
+    surface_id = os.environ.get("CMUX_SURFACE_ID", "").strip()
+    if not surface_id:
+        return
+
+    is_pending = payload.get("tool_confirmation_pending") is True
+    conv_id = _extract_conv_id(payload)
+    agent_state = str(payload.get("agent_state") or "").strip().lower()
+    is_active = agent_state in ACTIVE_AGENT_STATES
+
+    obs_path = _confirm_obs_path(surface_id)
+    state_path = _confirm_state_path(surface_id)
+    if not obs_path or not state_path:
+        return
+
+    # Ultra-fast hot path: when not pending and no prior state exists, do zero I/O.
+    if not is_pending and not os.path.exists(obs_path) and not os.path.exists(state_path):
+        return
+
+    now = time.time()
+    obs = _read_json_file(obs_path)
+    state = _read_json_file(state_path)
+
+    prev_pending = bool(obs.get("pending")) if obs else bool(state.get("appliedPending"))
+    prev_agent_state = str(obs.get("agentState") or "").strip().lower()
+    prev_conv = str(obs.get("convId") or state.get("appliedConvId") or "").strip()
+    applied = bool(state.get("appliedPending"))
+    applied_conv = str(state.get("appliedConvId") or "").strip()
+    applied_at = _as_float(state.get("appliedAt"))
+    need_mark_read = bool(state.get("needMarkRead"))
+    need_settle = bool(state.get("needSettle"))
+    cleared_at = _as_float(state.get("clearedAt"))
+    last_spawn = _as_float(obs.get("lastSpawnTs"))
+
+    effective_conv = conv_id or prev_conv
+    active_old_conv = applied_conv or str(state.get("settleConvId") or "").strip()
+    conv_switched = bool(effective_conv and active_old_conv and effective_conv != active_old_conv)
+    obs_changed = (
+        (not obs)
+        or (is_pending != prev_pending)
+        or (agent_state != prev_agent_state)
+        or (effective_conv != prev_conv)
+    )
+
+    if not is_pending and not applied and not need_mark_read and not need_settle and not obs_changed:
+        return
+
+    pending_edge = is_pending != prev_pending
+    clobbered = applied and is_pending and _bridge_clobbered_since(surface_id, applied_at)
+    work_pending = (
+        (is_pending and ((not applied) or conv_switched or clobbered))
+        or ((not is_pending) and (applied or need_mark_read or need_settle))
+    )
+    idle_settle_due = (
+        (not is_pending)
+        and need_settle
+        and (not is_active)
+        and cleared_at > 0
+        and (now - cleared_at) >= _idle_settle_grace_secs()
+    )
+    urgent_change = (
+        pending_edge
+        or (need_settle and is_active and prev_agent_state not in ACTIVE_AGENT_STATES)
+        or (conv_switched and (applied or need_mark_read or need_settle or is_pending))
+        or clobbered
+        or idle_settle_due
+    )
+    retry_due = (now - last_spawn) >= RETRY_DISPATCH_BACKOFF_SECS
+    # Always dispatch on any pending edge even if an in-flight worker hasn't persisted
+    # `appliedPending` yet, so a fast `True -> False` cannot be missed.
+    should_spawn = pending_edge or (work_pending and (urgent_change or retry_due))
+
+    if not (obs_changed or should_spawn):
+        return
+
+    owner_pid = _resolve_owner_pid(effective_conv, obs, state)
+    cwd = _extract_cwd(payload)
+    edge_ts = now if (is_pending != prev_pending or not obs) else _as_float(obs.get("edgeTs"), now)
+    new_obs = {
+        "pending": is_pending,
+        "agentState": agent_state,
+        "convId": effective_conv,
+        "cwd": cwd or str(obs.get("cwd") or ""),
+        "ownerPid": owner_pid,
+        "ownerConvId": effective_conv if owner_pid is not None else "",
+        "obsTs": now,
+        "edgeTs": edge_ts,
+        "lastSpawnTs": now if should_spawn else last_spawn,
+    }
+    _write_json_atomic(obs_path, new_obs)
+
+    if not should_spawn:
+        return
+
+    if os.environ.get("AGY_STATUSLINE_SYNC_DISPATCH", "").strip() == "1":
+        _sync_cmux_confirm_worker(surface_id)
+        return
+
+    _spawn_detached("--cmux-sync-surface", surface_id, owner_pid=owner_pid)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--style", choices=("chip", "editorial", "minimal"), default="chip")
@@ -669,21 +1597,50 @@ def main() -> None:
     parser.add_argument("--no-branch", action="store_true")
     parser.add_argument("--no-sandbox", action="store_true")
     parser.add_argument("--show-artifacts", action="store_true")
+    parser.add_argument("--no-cmux-confirm", action="store_true")
+    parser.add_argument("--cmux-sync-surface", default="")
+    parser.add_argument("--cmux-idle-check", default="")
     parser.add_argument("--title", action="store_true")
     args, _ = parser.parse_known_args()
 
+    if args.cmux_sync_surface:
+        try:
+            _sync_cmux_confirm_worker(args.cmux_sync_surface.strip())
+        except Exception:
+            pass
+        return
+
+    if args.cmux_idle_check:
+        try:
+            _idle_check_worker(args.cmux_idle_check.strip())
+        except Exception:
+            pass
+        return
+
     raw = sys.stdin.read().strip()
+    payload_valid = False
     try:
-        payload = json.loads(raw) if raw else {}
-        if not isinstance(payload, dict):
+        parsed = json.loads(raw) if raw else {}
+        if isinstance(parsed, dict) and parsed:
+            payload = parsed
+            payload_valid = True
+        else:
             payload = {}
     except json.JSONDecodeError:
         payload = {}
 
     if args.title:
         print(render_title(payload))
-    else:
-        print(render_status(payload, args))
+        sys.stdout.flush()
+        return
+
+    print(render_status(payload, args))
+    sys.stdout.flush()
+    if not args.no_cmux_confirm:
+        try:
+            sync_cmux_confirmation(payload, payload_valid)
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

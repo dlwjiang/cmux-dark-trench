@@ -29,6 +29,7 @@ Subcommands:
                  pinned tab title when the owning session exits.
 """
 
+import fcntl
 import json
 import os
 import re
@@ -99,6 +100,155 @@ def heal_state_path(surface_id: str) -> str:
     if not cache_dir or not surface_id:
         return ""
     return os.path.join(cache_dir, f"heal-{safe_surface_key(surface_id)}.json")
+
+
+def confirm_state_path(surface_id: str) -> str:
+    cache_dir = get_cache_dir()
+    if not cache_dir or not surface_id:
+        return ""
+    return os.path.join(cache_dir, f"statusline-confirm-{safe_surface_key(surface_id)}.json")
+
+
+def confirm_obs_path(surface_id: str) -> str:
+    cache_dir = get_cache_dir()
+    if not cache_dir or not surface_id:
+        return ""
+    return os.path.join(cache_dir, f"statusline-obs-{safe_surface_key(surface_id)}.json")
+
+
+def confirm_dispatch_lock_path(surface_id: str) -> str:
+    cache_dir = get_cache_dir()
+    if not cache_dir or not surface_id:
+        return ""
+    return os.path.join(cache_dir, f"statusline-confirm-{safe_surface_key(surface_id)}.dispatch.lock")
+
+
+def acquire_dispatch_lock(surface_id: str):
+    path = confirm_dispatch_lock_path(surface_id)
+    if not path:
+        return None
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        f = os.fdopen(fd, "r+", encoding="utf-8")
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        return f
+    except Exception:
+        return None
+
+
+def release_dispatch_lock(f) -> None:
+    if f is None:
+        return
+    try:
+        fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        pass
+    try:
+        f.close()
+    except Exception:
+        pass
+
+
+def bridge_clobber_path(surface_id: str) -> str:
+    cache_dir = get_cache_dir()
+    if not cache_dir or not surface_id:
+        return ""
+    return os.path.join(cache_dir, f"bridge-clobber-{safe_surface_key(surface_id)}.json")
+
+
+def record_bridge_clobber(surface_id: str, source: str, conv_id: str) -> None:
+    path = bridge_clobber_path(surface_id)
+    if not path:
+        return
+    write_json_atomic(path, {
+        "ts": time.time(),
+        "source": source,
+        "convId": conv_id,
+    })
+
+
+def has_active_statusline_confirm(
+    surface_id: str,
+    now: float,
+    current_conv_id: str = "",
+) -> bool:
+    """Return True if a live, matching-session statusline tool confirmation is open."""
+    obs = read_json_file(confirm_obs_path(surface_id))
+    if not obs or obs.get("pending") is not True:
+        return False
+
+    obs_ts = obs.get("obsTs")
+    obs_ts_f = float(obs_ts) if isinstance(obs_ts, (int, float)) else 0.0
+    if obs_ts_f > 0 and (now - obs_ts_f) > PENDING_ASK_TTL_SECS:
+        return False
+
+    obs_conv = str(obs.get("convId") or "").strip()
+    if current_conv_id and obs_conv and obs_conv != current_conv_id:
+        return False
+
+    confirm = read_json_file(confirm_state_path(surface_id))
+    obs_pid = obs.get("ownerPid")
+    if obs_pid is None and isinstance(confirm, dict):
+        obs_pid = confirm.get("ownerPid")
+    if not is_pid_alive(obs_pid):
+        return False
+
+    cur_owner = find_owning_agy_pid()
+    if cur_owner is not None and int(obs_pid) != cur_owner:
+        return False
+
+    return True
+
+
+def promote_statusline_confirm(surface_id: str, cwd: str, fallback_conv_id: str = "") -> bool:
+    """Ensure cmux reflects a live statusline confirmation (called under dispatch.lock)."""
+    obs = read_json_file(confirm_obs_path(surface_id))
+    if not obs or obs.get("pending") is not True:
+        return False
+    conv_id = str(obs.get("convId") or fallback_conv_id).strip()
+    if not conv_id:
+        return False
+    confirm = read_json_file(confirm_state_path(surface_id))
+    owner_pid = obs.get("ownerPid")
+    if owner_pid is None and isinstance(confirm, dict):
+        owner_pid = confirm.get("ownerPid")
+    if not is_pid_alive(owner_pid):
+        return False
+
+    notif = {
+        "conversationId": conv_id,
+        "session_id": conv_id,
+        "cwd": str(obs.get("cwd") or cwd or "").strip(),
+        "hookEventName": "Notification",
+        "hook_event_name": "Notification",
+        "notification_type": "permission_prompt",
+        "notificationType": "permission_prompt",
+        "message": "Tool confirmation pending",
+    }
+    if not run_cmux(
+        ["hooks", "enqueue", "antigravity", "notification"],
+        stdin_obj=notif,
+        extra_env={"CMUX_ANTIGRAVITY_PID": str(int(owner_pid))},
+    ):
+        return False
+
+    now = time.time()
+    updated = dict(confirm) if isinstance(confirm, dict) else {}
+    updated.update({
+        "appliedPending": True,
+        "appliedConvId": conv_id,
+        "appliedAt": now,
+        "cwd": str(obs.get("cwd") or cwd or updated.get("cwd") or "").strip(),
+        "ownerPid": int(owner_pid),
+        "ownerConvId": conv_id,
+        "needMarkRead": False,
+        "needSettle": False,
+        "settleConvId": "",
+        "idleCheckScheduledFor": 0.0,
+        "ts": now,
+    })
+    write_json_atomic(confirm_state_path(surface_id), updated)
+    return True
 
 
 def hook_sessions_path() -> str:
@@ -546,11 +696,15 @@ def handle_pre_ask(payload: dict) -> None:
         "notificationType": "permission_prompt",
         "message": question or "Waiting for your answer",
     }
-    run_cmux(
-        ["hooks", "enqueue", "antigravity", "notification"],
-        stdin_obj=notif,
-        extra_env=owner_pid_env(),
-    )
+    dl = acquire_dispatch_lock(surface_id)
+    try:
+        run_cmux(
+            ["hooks", "enqueue", "antigravity", "notification"],
+            stdin_obj=notif,
+            extra_env=owner_pid_env(),
+        )
+    finally:
+        release_dispatch_lock(dl)
 
 
 def handle_post_ask(payload: dict) -> None:
@@ -577,8 +731,9 @@ def handle_post_ask(payload: dict) -> None:
     else:
         pending, _ = remove_pending_asks_for_conv(pending, own_conv_id or root_conv_id)
 
+    post_token = f"post-ask:{os.getpid()}:{time.time_ns()}"
     save_stop_state(surface_id, {
-        "token": f"post-ask:{os.getpid()}:{time.time_ns()}",
+        "token": post_token,
         "event": "PostAsk",
         "convId": root_conv_id,
         "pendingAsks": pending,
@@ -591,27 +746,45 @@ def handle_post_ask(payload: dict) -> None:
     if pending:
         return
 
-    # All tracked asks on this surface are resolved: clear the unread badge.
-    mark_surface_read(workspace_id, surface_id)
-
-    # If ask_question failed/was cancelled (e.g. Esc), do not synthesize
-    # prompt-submit (`working`).
-    if payload.get("error"):
-        return
-
+    # All tracked asks on this surface are resolved; serialize with the statusline
+    # worker and re-validate ask ownership under dispatch.lock.
     cwd = str(payload.get("cwd") or os.getcwd()).strip()
-    resume = {
-        "conversationId": root_conv_id,
-        "session_id": root_conv_id,
-        "cwd": cwd,
-        "hookEventName": "PreInvocation",
-        "hook_event_name": "PreInvocation",
-    }
-    run_cmux(
-        ["hooks", "enqueue", "antigravity", "prompt-submit"],
-        stdin_obj=resume,
-        extra_env=owner_pid_env(),
-    )
+    dl = acquire_dispatch_lock(surface_id)
+    try:
+        latest_stop = load_stop_state(surface_id)
+        if not isinstance(latest_stop, dict) or latest_stop.get("token") != post_token:
+            return
+        if prune_pending_asks(latest_stop.get("pendingAsks"), time.time()):
+            return
+
+        if has_active_statusline_confirm(surface_id, time.time(), current_conv_id=root_conv_id):
+            confirm = read_json_file(confirm_state_path(surface_id))
+            if not confirm.get("appliedPending"):
+                promote_statusline_confirm(surface_id, cwd, fallback_conv_id=root_conv_id)
+            return
+
+        mark_surface_read(workspace_id, surface_id)
+
+        # If ask_question failed/was cancelled (e.g. Esc), do not synthesize
+        # prompt-submit (`working`).
+        if payload.get("error"):
+            return
+
+        resume = {
+            "conversationId": root_conv_id,
+            "session_id": root_conv_id,
+            "cwd": cwd,
+            "hookEventName": "PreInvocation",
+            "hook_event_name": "PreInvocation",
+        }
+        if run_cmux(
+            ["hooks", "enqueue", "antigravity", "prompt-submit"],
+            stdin_obj=resume,
+            extra_env=owner_pid_env(),
+        ):
+            record_bridge_clobber(surface_id, "post-ask", root_conv_id)
+    finally:
+        release_dispatch_lock(dl)
 
 
 def handle_pre_invocation(payload: dict) -> None:
@@ -774,12 +947,22 @@ def handle_stop_reassert() -> None:
     delay = stop_reassert_delay_sec()
     if delay > 0:
         time.sleep(delay)
-    entry = load_stop_state(surface_id)
-    if not isinstance(entry, dict) or entry.get("token") != token:
-        return
-    if entry.get("pendingAsks") or entry.get("askPending"):
-        return
-    keep_working(conv_id, cwd)
+    dl = acquire_dispatch_lock(surface_id)
+    try:
+        entry = load_stop_state(surface_id)
+        if not isinstance(entry, dict) or entry.get("token") != token:
+            return
+        if entry.get("pendingAsks") or entry.get("askPending"):
+            return
+        if has_active_statusline_confirm(surface_id, time.time(), current_conv_id=conv_id):
+            # cmux's native Stop hook already moved the session to idle; reassert
+            # the still-open tool confirmation so Ruby does not drop to Ready.
+            promote_statusline_confirm(surface_id, cwd, fallback_conv_id=conv_id)
+            return
+        if keep_working(conv_id, cwd):
+            record_bridge_clobber(surface_id, "stop-reassert", conv_id)
+    finally:
+        release_dispatch_lock(dl)
 
 
 def handle_session_end(payload: dict) -> None:
