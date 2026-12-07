@@ -37,13 +37,6 @@
         "timeout": 5,
         "type": "command"
       }
-    ],
-    "SessionEnd": [
-      {
-        "command": "$HOME/.config/cmux/sidebars/agy-cmux-bridge.py session-end",
-        "timeout": 5,
-        "type": "command"
-      }
     ]
   }
 }

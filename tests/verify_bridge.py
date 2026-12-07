@@ -13,7 +13,7 @@ import time
 BRIDGE = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "sidebars", "agy-cmux-bridge.py"))
 
 
-def make_env(tmpdir: str, fail_cmd: str = "") -> tuple[dict, str]:
+def make_env(tmpdir: str, fail_cmd: str = "", owner_pid: str | None = None) -> tuple[dict, str]:
     log_path = os.path.join(tmpdir, "cmux-calls.jsonl")
     mock_bin = os.path.join(tmpdir, "mock-cmux")
     sock_path = os.path.join(tmpdir, "mock.sock")
@@ -22,7 +22,7 @@ def make_env(tmpdir: str, fail_cmd: str = "") -> tuple[dict, str]:
     with open(mock_bin, "w", encoding="utf-8") as f:
         f.write(f"""#!/bin/sh
 cat >/dev/null 2>&1 || true
-echo "$*" >> {log_path!r}
+printf '%s\\t%s\\n' "${{CMUX_ANTIGRAVITY_PID:-}}" "$*" >> {log_path!r}
 if [ -n "$MOCK_FAIL_CMD" ]; then
   for a in "$@"; do
     if [ "$a" = "$MOCK_FAIL_CMD" ]; then
@@ -42,8 +42,14 @@ exit 0
         "CMUX_WORKSPACE_ID": "ws:test-1",
         "AGY_CMUX_BRIDGE_CACHE_DIR": os.path.join(tmpdir, "cache"),
         "AGY_CMUX_HOOK_SESSIONS_PATH": os.path.join(tmpdir, "hook-sessions.json"),
+        "AGY_CMUX_STOP_REASSERT_DELAY_SEC": "0.08",
         "MOCK_FAIL_CMD": fail_cmd,
     })
+    if owner_pid is not None:
+        env["AGY_CMUX_OWNER_PID"] = owner_pid
+    else:
+        env.pop("AGY_CMUX_OWNER_PID", None)
+    env.pop("CMUX_ANTIGRAVITY_PID", None)
     env.pop("CMUX_ANTIGRAVITY_HOOKS_DISABLED", None)
     return env, log_path
 
@@ -63,8 +69,25 @@ def run_bridge(mode: str, payload: dict, env: dict) -> subprocess.CompletedProce
 def read_calls(log_path: str) -> list[dict]:
     if not os.path.exists(log_path):
         return []
+    out = []
     with open(log_path, "r", encoding="utf-8") as f:
-        return [{"args": line.strip().split()} for line in f if line.strip()]
+        for line in f:
+            line = line.rstrip("\n")
+            if not line:
+                continue
+            pid_part, _, args_part = line.partition("\t")
+            out.append({"pid_env": pid_part, "args": args_part.strip().split()})
+    return out
+
+
+def wait_for_calls(log_path: str, min_count: int = 1, timeout: float = 1.5) -> list[dict]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        calls = read_calls(log_path)
+        if len(calls) >= min_count:
+            return calls
+        time.sleep(0.02)
+    return read_calls(log_path)
 
 
 def test_stop_reassert_cancelled_by_pre_ask():
@@ -76,19 +99,17 @@ def test_stop_reassert_cancelled_by_pre_ask():
             "fullyIdle": False,
             "cwd": "/tmp",
         }, env)
-        time.sleep(0.08)
         res = run_bridge("pre-ask", {
             "conversationId": "c1",
             "cwd": "/tmp",
             "toolCall": {"id": "t1", "name": "ask_question", "args": {"questions": [{"question": "Deploy?"}]}},
         }, env)
         assert json.loads(res.stdout) == {"decision": "allow"}
-        time.sleep(0.45)
+        time.sleep(0.35)
         calls = read_calls(log_path)
         cmds = [" ".join(c["args"][2:]) for c in calls]
+        # Deferred stop-reassert was cancelled by pre-ask -> 0 synthetic prompt-submits!
         assert cmds == [
-            "hooks enqueue antigravity prompt-submit",
-            "mark-notification-read --workspace ws:test-1 --surface surface:test-1",
             "hooks enqueue antigravity notification",
         ], f"Unexpected command sequence: {cmds}"
 
@@ -119,6 +140,64 @@ def test_post_ask_error_vs_success():
             "mark-notification-read --workspace ws:test-1 --surface surface:test-1",
             "hooks enqueue antigravity prompt-submit",
         ], cmds
+
+
+def test_concurrent_asks_correlate_by_tool_call_id():
+    """A asks -> B asks -> A answers must preserve B's pending ask (no mark-read / no prompt-submit)."""
+    with tempfile.TemporaryDirectory(dir="/tmp") as td:
+        env, log_path = make_env(td)
+        run_bridge("pre-ask", {
+            "conversationId": "child-A",
+            "parentConversationId": "root-1",
+            "rootConversationId": "root-1",
+            "cwd": "/tmp",
+            "toolCall": {"id": "tc-A", "name": "ask_question", "args": {"questions": [{"question": "Q A?"}]}},
+        }, env)
+        run_bridge("pre-ask", {
+            "conversationId": "child-B",
+            "parentConversationId": "root-1",
+            "rootConversationId": "root-1",
+            "cwd": "/tmp",
+            "toolCall": {"id": "tc-B", "name": "ask_question", "args": {"questions": [{"question": "Q B?"}]}},
+        }, env)
+        # Root doing a step or stopping must NOT clear child B's pending ask
+        run_bridge("pre-invocation", {"conversationId": "root-1", "cwd": "/tmp", "lastUserInput": "/help"}, env)
+        run_bridge("stop", {
+            "conversationId": "root-1",
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": False,
+            "cwd": "/tmp",
+        }, env)
+        time.sleep(0.15)
+        # Answering A while B is still open MUST NOT emit mark-notification-read or prompt-submit
+        run_bridge("post-ask", {
+            "conversationId": "child-A",
+            "parentConversationId": "root-1",
+            "rootConversationId": "root-1",
+            "cwd": "/tmp",
+            "toolCall": {"id": "tc-A", "name": "ask_question"},
+        }, env)
+        cmds_mid = [" ".join(c["args"][2:]) for c in read_calls(log_path)]
+        assert cmds_mid == [
+            "hooks enqueue antigravity notification",
+            "hooks enqueue antigravity notification",
+        ], f"Answering A clobbered B: {cmds_mid}"
+
+        # Answering B clears the last pending ask -> NOW mark-read + prompt-submit fire
+        run_bridge("post-ask", {
+            "conversationId": "child-B",
+            "parentConversationId": "root-1",
+            "rootConversationId": "root-1",
+            "cwd": "/tmp",
+            "toolCall": {"id": "tc-B", "name": "ask_question"},
+        }, env)
+        cmds_end = [" ".join(c["args"][2:]) for c in read_calls(log_path)]
+        assert cmds_end == [
+            "hooks enqueue antigravity notification",
+            "hooks enqueue antigravity notification",
+            "mark-notification-read --workspace ws:test-1 --surface surface:test-1",
+            "hooks enqueue antigravity prompt-submit",
+        ], f"Expected clean completion after B answered: {cmds_end}"
 
 
 def test_pre_ask_then_stop_user_canceled_clears_unread():
@@ -158,7 +237,7 @@ def test_subagent_ignored_for_title_and_stop():
             "terminationReason": "NO_TOOL_CALL",
             "fullyIdle": False,
         }, env)
-        time.sleep(0.05)
+        time.sleep(0.15)
         assert read_calls(log_path) == [], "Subagent should not emit rename-tab or keep_working"
 
 
@@ -173,20 +252,32 @@ def test_stop_allowlist():
     for reason in skip_reasons:
         with tempfile.TemporaryDirectory(dir="/tmp") as td:
             env, log_path = make_env(td)
-            run_bridge("stop", {"conversationId": "c1", "terminationReason": reason, "cwd": "/tmp"}, env)
+            run_bridge("stop", {"conversationId": "c1", "terminationReason": reason, "fullyIdle": False, "cwd": "/tmp"}, env)
+            time.sleep(0.14)
             assert read_calls(log_path) == [], f"Expected skip for {reason!r}"
 
+    # Omitted fullyIdle must NOT emit synthetic prompt-submit even for NO_TOOL_CALL
+    with tempfile.TemporaryDirectory(dir="/tmp") as td:
+        env, log_path = make_env(td)
+        run_bridge("stop", {"conversationId": "c1", "terminationReason": "NO_TOOL_CALL", "cwd": "/tmp"}, env)
+        time.sleep(0.14)
+        assert read_calls(log_path) == [], "Omitted fullyIdle should settle normally"
+
+    # Explicit fullyIdle: False on allowlisted reasons emits exactly 1 prompt-submit (no broad mark-read)
     for reason in keep_reasons:
         with tempfile.TemporaryDirectory(dir="/tmp") as td:
-            env, log_path = make_env(td)
-            run_bridge("stop", {"conversationId": "c1", "terminationReason": reason, "cwd": "/tmp"}, env)
-            calls = read_calls(log_path)
-            assert len(calls) >= 2 and "prompt-submit" in calls[0]["args"], f"Expected keep_working for {reason!r}"
+            env, log_path = make_env(td, owner_pid=str(os.getpid()))
+            run_bridge("stop", {"conversationId": "c1", "terminationReason": reason, "fullyIdle": False, "cwd": "/tmp"}, env)
+            calls = wait_for_calls(log_path, min_count=1, timeout=1.5)
+            cmds = [" ".join(c["args"][2:]) for c in calls]
+            assert cmds == ["hooks enqueue antigravity prompt-submit"], f"Expected single prompt-submit for {reason!r}, got {cmds}"
+            assert calls[0]["pid_env"] == str(os.getpid()), calls
 
     # fullyIdle: True always skips even on NO_TOOL_CALL
     with tempfile.TemporaryDirectory(dir="/tmp") as td:
         env, log_path = make_env(td)
         run_bridge("stop", {"conversationId": "c1", "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "cwd": "/tmp"}, env)
+        time.sleep(0.14)
         assert read_calls(log_path) == []
 
 
@@ -237,12 +328,25 @@ def test_malformed_and_session_end_ownership():
         assert "clear_name" in calls[-1]["args"]
 
 
+def test_pid_healer_fails_closed_without_verified_agy_pid():
+    """Without a verified live `agy` ancestor PID, healer MUST NOT emit session-start (prevents python3-PID loop)."""
+    with tempfile.TemporaryDirectory(dir="/tmp") as td:
+        env, log_path = make_env(td, owner_pid=None)
+        env["CMUX_SURFACE_ID"] = "3D7B7F0A-E212-4A50-A298-A2579251A737"
+        with open(env["AGY_CMUX_HOOK_SESSIONS_PATH"], "w", encoding="utf-8") as f:
+            json.dump({"sessions": {"conv-dead": {"pid": 99999999, "agentLifecycle": "running"}}}, f)
+
+        run_bridge("pre-invocation", {"conversationId": "conv-dead", "cwd": "/tmp", "lastUserInput": "/help"}, env)
+        assert read_calls(log_path) == [], "Healer must fail closed when no owning agy PID is verified"
+
+
 def test_dead_pid_resumed_session_heals_and_debounces():
     with tempfile.TemporaryDirectory(dir="/tmp") as td:
-        env, log_path = make_env(td)
+        my_pid = os.getpid()
+        other_live_pid = os.getppid() if os.getppid() > 1 and os.getppid() != my_pid else my_pid
+        env, log_path = make_env(td, owner_pid=str(my_pid))
         env["CMUX_SURFACE_ID"] = "3D7B7F0A-E212-4A50-A298-A2579251A737"
         sessions_path = env["AGY_CMUX_HOOK_SESSIONS_PATH"]
-        # Use a guaranteed-dead PID (99999999)
         with open(sessions_path, "w", encoding="utf-8") as f:
             json.dump({
                 "sessions": {
@@ -251,69 +355,111 @@ def test_dead_pid_resumed_session_heals_and_debounces():
                         "agentLifecycle": "running",
                         "surfaceId": "3D7B7F0A-E212-4A50-A298-A2579251A737",
                     },
+                    "conv-reused": {
+                        "pid": other_live_pid,
+                        "agentLifecycle": "running",
+                        "surfaceId": "3D7B7F0A-E212-4A50-A298-A2579251A737",
+                    },
                     "conv-alive": {
-                        "pid": os.getpid(),
+                        "pid": my_pid,
                         "agentLifecycle": "running",
                         "surfaceId": "3D7B7F0A-E212-4A50-A298-A2579251A737",
                     },
                     "conv-moved": {
-                        "pid": os.getpid(),
+                        "pid": my_pid,
                         "agentLifecycle": "running",
                         "surfaceId": "11111111-1111-1111-1111-111111111111",
                     },
                     "conv-ended": {
-                        "pid": os.getpid(),
+                        "pid": my_pid,
                         "agentLifecycle": "ended",
                         "surfaceId": "3D7B7F0A-E212-4A50-A298-A2579251A737",
                     },
                 }
             }, f)
 
-        # 1. Dead PID -> emits session-start + prompt-submit (even with no prompt / slash command)
+        # 1. Dead PID -> emits session-start + prompt-submit with CMUX_ANTIGRAVITY_PID=my_pid
         run_bridge("pre-invocation", {"conversationId": "conv-dead", "cwd": "/tmp", "lastUserInput": "/help"}, env)
-        cmds = [" ".join(c["args"][2:]) for c in read_calls(log_path)]
+        calls = read_calls(log_path)
+        cmds = [" ".join(c["args"][2:]) for c in calls]
         assert cmds == [
             "hooks enqueue antigravity session-start",
             "hooks enqueue antigravity prompt-submit",
         ], cmds
+        assert all(c["pid_env"] == str(my_pid) for c in calls), calls
 
-        # Immediate repeat within 5s cooldown does NOT spam session-start again
+        # Immediate repeat within 5s cooldown does NOT spam session-start again (even if recorded pid changed!)
+        with open(sessions_path, "w", encoding="utf-8") as f:
+            json.dump({"sessions": {"conv-dead": {"pid": 88888888, "agentLifecycle": "running"}}}, f)
         run_bridge("pre-invocation", {"conversationId": "conv-dead", "cwd": "/tmp", "lastUserInput": "/help"}, env)
         assert len(read_calls(log_path)) == 2
 
-        # 2. Live PID + same surface + running -> NO session-start
+        # Restore sessions file for remaining cases
+        with open(sessions_path, "w", encoding="utf-8") as f:
+            json.dump({
+                "sessions": {
+                    "conv-reused": {
+                        "pid": other_live_pid,
+                        "agentLifecycle": "running",
+                        "surfaceId": "3D7B7F0A-E212-4A50-A298-A2579251A737",
+                    },
+                    "conv-alive": {
+                        "pid": my_pid,
+                        "agentLifecycle": "running",
+                        "surfaceId": "3D7B7F0A-E212-4A50-A298-A2579251A737",
+                    },
+                    "conv-moved": {
+                        "pid": my_pid,
+                        "agentLifecycle": "running",
+                        "surfaceId": "11111111-1111-1111-1111-111111111111",
+                    },
+                    "conv-ended": {
+                        "pid": my_pid,
+                        "agentLifecycle": "ended",
+                        "surfaceId": "3D7B7F0A-E212-4A50-A298-A2579251A737",
+                    },
+                }
+            }, f)
+
+        # 2. Live matching owner PID + same surface + running -> NO session-start
         run_bridge("pre-invocation", {"conversationId": "conv-alive", "cwd": "/tmp", "lastUserInput": "/help"}, env)
         assert len(read_calls(log_path)) == 2
 
-        # 3. Live PID + moved surface -> emits session-start + prompt-submit
+        # 3. Live PID mismatch (e.g. OS PID reuse by another live process) -> heals!
+        if other_live_pid != my_pid:
+            run_bridge("pre-invocation", {"conversationId": "conv-reused", "cwd": "/tmp", "lastUserInput": "/help"}, env)
+            assert len(read_calls(log_path)) == 4
+        base_n = len(read_calls(log_path))
+
+        # 4. Live PID + moved surface -> emits session-start + prompt-submit
         run_bridge("pre-invocation", {"conversationId": "conv-moved", "cwd": "/tmp", "lastUserInput": "/help"}, env)
         cmds = [" ".join(c["args"][2:]) for c in read_calls(log_path)]
-        assert cmds[2:] == [
+        assert cmds[base_n:] == [
             "hooks enqueue antigravity session-start",
             "hooks enqueue antigravity prompt-submit",
         ], cmds
 
-        # 4. Live PID + ended lifecycle -> emits session-start + prompt-submit
+        # 5. Live PID + ended lifecycle -> emits session-start + prompt-submit
         run_bridge("pre-invocation", {"conversationId": "conv-ended", "cwd": "/tmp", "lastUserInput": "/help"}, env)
         cmds = [" ".join(c["args"][2:]) for c in read_calls(log_path)]
-        assert cmds[4:] == [
+        assert cmds[base_n + 2:] == [
             "hooks enqueue antigravity session-start",
             "hooks enqueue antigravity prompt-submit",
         ], cmds
 
-        # 5. Subagent with dead PID -> ignored
+        # 6. Subagent with dead PID -> ignored
         run_bridge("pre-invocation", {
             "conversationId": "conv-dead",
             "parentConversationId": "root-1",
             "cwd": "/tmp",
             "lastUserInput": "/help",
         }, env)
-        assert len(read_calls(log_path)) == 6
+        assert len(read_calls(log_path)) == base_n + 4
 
 
 def test_dead_pid_heal_retries_after_failure():
     with tempfile.TemporaryDirectory(dir="/tmp") as td:
-        env_fail, log_path = make_env(td, fail_cmd="session-start")
+        env_fail, log_path = make_env(td, fail_cmd="session-start", owner_pid=str(os.getpid()))
         sessions_path = env_fail["AGY_CMUX_HOOK_SESSIONS_PATH"]
         with open(sessions_path, "w", encoding="utf-8") as f:
             json.dump({"sessions": {"conv-retry": {"pid": 99999999, "agentLifecycle": "running"}}}, f)
@@ -323,10 +469,10 @@ def test_dead_pid_heal_retries_after_failure():
         cmds = [" ".join(c["args"][2:]) for c in read_calls(log_path)]
         assert cmds == ["hooks enqueue antigravity session-start"], cmds
 
-        # Second attempt succeeds -> emits session-start + prompt-submit
-        env_ok = env_fail.copy()
-        env_ok["MOCK_FAIL_CMD"] = ""
-        run_bridge("pre-invocation", {"conversationId": "conv-retry", "cwd": "/tmp", "lastUserInput": "/help"}, env_ok)
+        # Failing prompt-submit also must NOT latch cooldown
+        env_fail2 = env_fail.copy()
+        env_fail2["MOCK_FAIL_CMD"] = "prompt-submit"
+        run_bridge("pre-invocation", {"conversationId": "conv-retry", "cwd": "/tmp", "lastUserInput": "/help"}, env_fail2)
         cmds = [" ".join(c["args"][2:]) for c in read_calls(log_path)]
         assert cmds == [
             "hooks enqueue antigravity session-start",
@@ -334,16 +480,27 @@ def test_dead_pid_heal_retries_after_failure():
             "hooks enqueue antigravity prompt-submit",
         ], cmds
 
+        # Third attempt succeeds -> emits session-start + prompt-submit and latches cooldown
+        env_ok = env_fail.copy()
+        env_ok["MOCK_FAIL_CMD"] = ""
+        run_bridge("pre-invocation", {"conversationId": "conv-retry", "cwd": "/tmp", "lastUserInput": "/help"}, env_ok)
+        assert len(read_calls(log_path)) == 5
+        # Immediate fourth attempt is debounced
+        run_bridge("pre-invocation", {"conversationId": "conv-retry", "cwd": "/tmp", "lastUserInput": "/help"}, env_ok)
+        assert len(read_calls(log_path)) == 5
+
 
 if __name__ == "__main__":
     for fn in [
         test_stop_reassert_cancelled_by_pre_ask,
         test_post_ask_error_vs_success,
+        test_concurrent_asks_correlate_by_tool_call_id,
         test_pre_ask_then_stop_user_canceled_clears_unread,
         test_subagent_ignored_for_title_and_stop,
         test_stop_allowlist,
         test_failed_rename_retries_and_invocation_num_skips_redundancy,
         test_malformed_and_session_end_ownership,
+        test_pid_healer_fails_closed_without_verified_agy_pid,
         test_dead_pid_resumed_session_heals_and_debounces,
         test_dead_pid_heal_retries_after_failure,
     ]:

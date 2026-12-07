@@ -15,35 +15,61 @@
 #   [[ -f ~/.config/cmux/packs/dark-trench/cmux-ports-password-mode.zsh ]] && \
 #     source ~/.config/cmux/packs/dark-trench/cmux-ports-password-mode.zsh
 
+# Guard against double-registration if sourced more than once
+(( ${+_CMUX_DT_PORTS_HOOK_LOADED} )) && return 0
+
 if [[ -n "${CMUX_WORKSPACE_ID:-}" && -n "${CMUX_SURFACE_ID:-}" \
    && -x "${CMUX_BUNDLED_CLI_PATH:-}" \
    && "${CMUX_SOCKET_PATH:-}" == /* && -S "${CMUX_SOCKET_PATH:-}" ]]; then
+  typeset -g _CMUX_DT_PORTS_HOOK_LOADED=1
   typeset -g _CMUX_DT_TTY_REPORTED=0
+  typeset -g _CMUX_DT_TTY_ATTEMPTS=0
   typeset -g _CMUX_DT_CMD_RAN=0
+  # Marker file written ONLY after surface.report_tty exits 0 so a transient
+  # startup failure retries cleanly instead of permanently disabling port scan.
+  typeset -g _CMUX_DT_TTY_MARKER="${TMPDIR:-/tmp}/cmux-dt-tty-${UID}-$$-${CMUX_SURFACE_ID//[^A-Za-z0-9._-]/_}"
+
+  _cmux_dt_cleanup_marker() {
+    [[ -n "${_CMUX_DT_TTY_MARKER:-}" ]] && rm -f "$_CMUX_DT_TTY_MARKER" 2>/dev/null || true
+  }
 
   _cmux_dt_report_tty_and_kick() {
     setopt local_options no_bg_nice no_monitor
     local reason="$1"
     local cli="$CMUX_BUNDLED_CLI_PATH"
-    if (( ! _CMUX_DT_TTY_REPORTED )); then
+    local marker="$_CMUX_DT_TTY_MARKER"
+
+    if (( ! _CMUX_DT_TTY_REPORTED )) && [[ -f "$marker" ]]; then
+      _CMUX_DT_TTY_REPORTED=1
+    fi
+
+    if (( ! _CMUX_DT_TTY_REPORTED )) && (( _CMUX_DT_TTY_ATTEMPTS < 6 )); then
       local t="${TTY:-}"
       [[ -n "$t" && "$t" != "/dev/tty" ]] || t="$(tty 2>/dev/null || true)"
       t="${t##*/}"
       if [[ -n "$t" && "$t" != "tty" && "$t" != "not a tty" && "$t" != *\"* && "$t" != *\\* ]]; then
-        _CMUX_DT_TTY_REPORTED=1
+        (( _CMUX_DT_TTY_ATTEMPTS += 1 ))
         {
-          "$cli" rpc surface.report_tty "{\"workspace_id\":\"$CMUX_WORKSPACE_ID\",\"surface_id\":\"$CMUX_SURFACE_ID\",\"tty_name\":\"$t\"}" >/dev/null 2>&1 \
-            && "$cli" rpc surface.ports_kick "{\"workspace_id\":\"$CMUX_WORKSPACE_ID\",\"surface_id\":\"$CMUX_SURFACE_ID\",\"reason\":\"$reason\"}" >/dev/null 2>&1
+          if "$cli" rpc surface.report_tty "{\"workspace_id\":\"$CMUX_WORKSPACE_ID\",\"surface_id\":\"$CMUX_SURFACE_ID\",\"tty_name\":\"$t\"}" >/dev/null 2>&1; then
+            : >| "$marker" 2>/dev/null || true
+            "$cli" rpc surface.ports_kick "{\"workspace_id\":\"$CMUX_WORKSPACE_ID\",\"surface_id\":\"$CMUX_SURFACE_ID\",\"reason\":\"$reason\"}" >/dev/null 2>&1
+          fi
         } >/dev/null 2>&1 &!
       fi
       return 0
     fi
-    {
-      "$cli" rpc surface.ports_kick "{\"workspace_id\":\"$CMUX_WORKSPACE_ID\",\"surface_id\":\"$CMUX_SURFACE_ID\",\"reason\":\"$reason\"}" >/dev/null 2>&1
-    } >/dev/null 2>&1 &!
+
+    if (( _CMUX_DT_TTY_REPORTED )); then
+      {
+        "$cli" rpc surface.ports_kick "{\"workspace_id\":\"$CMUX_WORKSPACE_ID\",\"surface_id\":\"$CMUX_SURFACE_ID\",\"reason\":\"$reason\"}" >/dev/null 2>&1
+      } >/dev/null 2>&1 &!
+    fi
   }
 
   _cmux_dt_tty_precmd() {
+    if (( ! _CMUX_DT_TTY_REPORTED )) && [[ -f "$_CMUX_DT_TTY_MARKER" ]]; then
+      _CMUX_DT_TTY_REPORTED=1
+    fi
     if (( ! _CMUX_DT_TTY_REPORTED )); then
       _cmux_dt_report_tty_and_kick command
     elif (( _CMUX_DT_CMD_RAN )); then
@@ -60,4 +86,5 @@ if [[ -n "${CMUX_WORKSPACE_ID:-}" && -n "${CMUX_SURFACE_ID:-}" \
   autoload -Uz add-zsh-hook
   add-zsh-hook precmd _cmux_dt_tty_precmd
   add-zsh-hook preexec _cmux_dt_ports_preexec
+  add-zsh-hook zshexit _cmux_dt_cleanup_marker
 fi

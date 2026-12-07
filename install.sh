@@ -157,6 +157,11 @@ if [[ "$INSTALL_SIDEBAR" == "true" ]]; then
   cp -p "${SCRIPT_DIR}/sidebars/agy-statusline.py" "${SIDEBAR_DIR}/agy-statusline.py"
   chmod +x "${SIDEBAR_DIR}/agy-cmux-bridge.py" "${SIDEBAR_DIR}/agy-title.py" "${SIDEBAR_DIR}/agy-statusline.py"
   echo "  Installed sidebar -> ${SIDEBAR_DIR}/flight-strips.js (+ agy-cmux-bridge.py, agy-title.py, agy-statusline.py)"
+elif [[ "$WITH_AGY_HOOKS" == "true" ]]; then
+  # Ensure the hook target exists even when --no-sidebar is combined with --with-agy-hooks.
+  cp -p "${SCRIPT_DIR}/sidebars/agy-cmux-bridge.py" "${SIDEBAR_DIR}/agy-cmux-bridge.py"
+  chmod +x "${SIDEBAR_DIR}/agy-cmux-bridge.py"
+  echo "  Installed Antigravity bridge -> ${SIDEBAR_DIR}/agy-cmux-bridge.py"
 fi
 
 # 3. Wire pack into ~/.config/cmux/cmux.json (JSONC-safe, preserving comments & user config)
@@ -238,12 +243,15 @@ if [[ "$WITH_AGY_HOOKS" == "true" ]]; then
     echo "  Backed up ${AGY_HOOKS_JSON} -> ${AGY_HOOKS_JSON}.${TS}.bak"
   fi
   python3 - "$AGY_HOOKS_JSON" "${SCRIPT_DIR}/hooks/antigravity-hooks.snippet.json" "${SIDEBAR_DIR}/agy-cmux-bridge.py" <<'PY'
-import json, sys
+import json, os, sys, tempfile
 from pathlib import Path
 
 hooks_path = Path(sys.argv[1])
 snippet_path = Path(sys.argv[2])
 bridge_path = sys.argv[3]
+
+if not os.access(bridge_path, os.X_OK):
+    raise SystemExit(f"Expected executable bridge script at {bridge_path}")
 
 snippet_text = snippet_path.read_text(encoding="utf-8").replace(
     "$HOME/.config/cmux/sidebars/agy-cmux-bridge.py",
@@ -259,7 +267,17 @@ else:
     existing = {}
 
 existing["flight-strips-bridge"] = snippet["flight-strips-bridge"]
-hooks_path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+fd, tmp_name = tempfile.mkstemp(prefix=".hooks-", suffix=".json", dir=str(hooks_path.parent))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(json.dumps(existing, indent=2) + "\n")
+    os.replace(tmp_name, hooks_path)
+except Exception:
+    try:
+        os.unlink(tmp_name)
+    except Exception:
+        pass
+    raise
 print(f"  Wired flight-strips-bridge hooks into {hooks_path}")
 PY
 fi
@@ -284,9 +302,15 @@ fi
 # 7. Validate, select sidebar, and reload cmux live
 if [[ -n "$CMUX_BIN" ]]; then
   if [[ "$INSTALL_SIDEBAR" == "true" ]]; then
-    "$CMUX_BIN" sidebar validate flight-strips || true
-    "$CMUX_BIN" sidebar select flight-strips || true
-    "$CMUX_BIN" sidebar reload flight-strips || true
+    if ! "$CMUX_BIN" sidebar validate flight-strips; then
+      echo "  Warning: 'cmux sidebar validate flight-strips' failed (is cmux running?)." >&2
+    fi
+    if ! "$CMUX_BIN" sidebar select flight-strips; then
+      echo "  Note: run 'cmux sidebar select flight-strips' once cmux is running." >&2
+    fi
+    if ! "$CMUX_BIN" sidebar reload flight-strips; then
+      echo "  Note: run 'cmux sidebar reload flight-strips' once cmux is running." >&2
+    fi
   fi
   "$CMUX_BIN" reload-config && echo "  Reloaded cmux live!" || echo "  Note: run 'cmux reload-config' once cmux is running."
 else

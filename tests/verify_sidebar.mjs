@@ -275,4 +275,43 @@ function makeHarness(workspaces, selectedId = "w1", clockEpoch = 100000) {
   assert.equal(m.agentSurfaces[1].rightText, "running · 10s");
 }
 
+// 9. Sibling subagent `working` NEVER erases live `needs_input`; same session moving on DOES; different CLI >90s DOES
+{
+  // Sibling Antigravity subagent working 30s after child-A asked a question -> Ruby `blocked` MUST win
+  const wsSibling = {
+    id: "w1", title: "Collab", selected: false, unread: 1,
+    tabs: [{ surfaceId: "s1", title: "Deploy check", directory: "/repo" }],
+    agents: [
+      { id: "child-A", sessionId: "child-A", kind: "antigravity", status: "needs_input", surfaceId: "s1", lastActivityAt: 1000 },
+      { id: "child-B", sessionId: "child-B", kind: "antigravity", status: "working", surfaceId: "s1", lastActivityAt: 1030 },
+    ],
+  };
+  const hSibling = makeHarness([wsSibling], "w0", 1035);
+  assert.equal(hSibling.buildWorkspaceModel(wsSibling, 0, 1035).agentSurfaces[0].status, "blocked");
+
+  // Same session moving from needs_input -> working >5s later -> amber `work` wins
+  const wsSame = {
+    id: "w1", title: "Collab", selected: false, unread: 0,
+    tabs: [{ surfaceId: "s1", title: "Deploy check", directory: "/repo" }],
+    agents: [
+      { id: "s-1", sessionId: "s-1", kind: "antigravity", status: "needs_input", surfaceId: "s1", lastActivityAt: 1000 },
+      { id: "s-1", sessionId: "s-1", kind: "antigravity", status: "working", surfaceId: "s1", lastActivityAt: 1010 },
+    ],
+  };
+  const hSame = makeHarness([wsSame], "w0", 1012);
+  assert.equal(hSame.buildWorkspaceModel(wsSame, 0, 1012).agentSurfaces[0].status, "work");
+
+  // Crashed older different CLI (codex) needs_input beaten by newer antigravity working >90s later
+  const wsDiffCli = {
+    id: "w1", title: "Collab", selected: false, unread: 0,
+    tabs: [{ surfaceId: "s1", title: "Deploy check", directory: "/repo" }],
+    agents: [
+      { id: "c1", sessionId: "c1", kind: "codex", status: "needs_input", surfaceId: "s1", lastActivityAt: 1000 },
+      { id: "a1", sessionId: "a1", kind: "antigravity", status: "working", surfaceId: "s1", lastActivityAt: 1120 },
+    ],
+  };
+  const hDiffCli = makeHarness([wsDiffCli], "w0", 1125);
+  assert.equal(hDiffCli.buildWorkspaceModel(wsDiffCli, 0, 1125).agentSurfaces[0].status, "work");
+}
+
 console.log("ALL SIDEBAR TESTS PASSED");

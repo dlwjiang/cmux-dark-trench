@@ -180,6 +180,10 @@ function isPlainShellTitle(tab) {
   return raw.startsWith("~/") || raw.startsWith("/") || raw.startsWith("…/") || raw.startsWith(".../");
 }
 
+function agentSessionKey(a) {
+  return normId(a?.sessionId || a?.id);
+}
+
 function pickBetterAgent(prev, cur) {
   if (!prev) return cur;
   const pr = agentRank(prev);
@@ -190,10 +194,32 @@ function pickBetterAgent(prev, cur) {
   const curActive = cur.status === "working" || cur.status === "needs_input";
 
   if (prevTs > 0 && curTs > 0) {
-    // Two competing active records (e.g. stale crashed needs_input vs live working):
-    // prefer the newer one outside the brief tie window.
-    if (prevActive && curActive && Math.abs(curTs - prevTs) > AGENT_RECENCY_TIE_SECS) {
-      return curTs > prevTs ? cur : prev;
+    // Two competing active records:
+    if (prevActive && curActive) {
+      if (prev.status !== cur.status) {
+        const needsRec = prev.status === "needs_input" ? prev : cur;
+        const workRec = prev.status === "needs_input" ? cur : prev;
+        const needsTs = prev.status === "needs_input" ? prevTs : curTs;
+        const workTs = prev.status === "needs_input" ? curTs : prevTs;
+        const prevSk = agentSessionKey(prev);
+        const curSk = agentSessionKey(cur);
+        const sameSession = Boolean(prevSk && curSk && prevSk === curSk);
+        const sameKind = canonicalAgentKind(prev) === canonicalAgentKind(cur);
+        // Never let a sibling subagent's `working` record (same CLI, different
+        // session) erase another session's live `needs_input` gate. Only allow
+        // `working` to beat `needs_input` when the *same* session moved on
+        // (>5s newer) or when a *different* CLI took over the pane (>90s newer).
+        if (sameSession && workTs > needsTs + AGENT_RECENCY_TIE_SECS) {
+          return workRec;
+        }
+        if (!sameKind && workTs > needsTs + AGENT_DIFF_KIND_IDLE_OVERRIDE_SECS) {
+          return workRec;
+        }
+        return needsRec;
+      }
+      if (Math.abs(curTs - prevTs) > AGENT_RECENCY_TIE_SECS) {
+        return curTs > prevTs ? cur : prev;
+      }
     }
     // Active vs idle: never let an idle record (e.g. a finishing subagent) hide
     // a live `needs_input` gate; only let a substantially newer idle record beat
@@ -1120,7 +1146,6 @@ function workspaceStrip(s) {
     .borderWidth(1)
     .frame({ maxWidth: "infinity" })
     .onTap(() => selectWorkspace(s().id))
-    .onDoubleTap(() => setEditingId(s().id))
     .contextMenu(stripContextMenu(s));
 }
 
