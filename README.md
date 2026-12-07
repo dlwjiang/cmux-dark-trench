@@ -82,6 +82,16 @@ The pack registers three `settingPresets` in cmux so you can switch active-pane 
 
 ---
 
+## Architecture & Surface State Machine
+
+All Antigravity lifecycle hooks route through a single gated writer ([`sidebars/agy-cmux-bridge.py`](sidebars/agy-cmux-bridge.py)) backed by a pure, zero-I/O 5-state FSM ([`sidebars/lib/bridge_fsm.py`](sidebars/lib/bridge_fsm.py)) and exhaustive invariant proofs (`I1`–`I7`):
+
+![Single-Writer Architecture & Surface FSM](assets/architecture-fsm.svg)
+
+See [`docs/architecture-and-fsm.md`](docs/architecture-and-fsm.md) for the full Mermaid sequence/state diagrams, reduction breakdown, and formal invariant definitions.
+
+---
+
 ## Known `cmux` Gotchas & Workarounds (Included)
 
 While running Flight Strips daily on `cmux` v0.65.x with multiple Antigravity (`agy`) agents and local dev servers, we hit several subtle `cmux` / hook edge cases. Every one of these is fixed in this repo without touching `cmux.app`:
