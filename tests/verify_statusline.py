@@ -112,6 +112,7 @@ def base_payload(
     session_id: str = "conv-1",
     agent_state: str = "running",
     pending: bool | None = None,
+    task_count: int | None = None,
 ) -> dict:
     p = {
         "session_id": session_id,
@@ -124,6 +125,8 @@ def base_payload(
         p["tool_confirmation_pending"] = True
     elif pending is False:
         p["tool_confirmation_pending"] = False
+    if task_count is not None:
+        p["task_count"] = task_count
     return p
 
 
@@ -644,6 +647,46 @@ def test_fast_clear_edge_while_raise_inflight_still_reconciles() -> None:
         assert read_calls(log_path) == [], read_calls(log_path)
 
 
+def test_background_task_and_tool_use_stay_working_after_confirm_clear() -> None:
+    # Part A: Clearing confirm while idle + active background task (task_count > 0) must
+    # resume working (`prompt-submit`) and NEVER emit `stop`.
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        my_pid = str(os.getpid())
+        env, log_path, _ = make_env(tmp, owner_pid=my_pid)
+        run_statusline(base_payload(agent_state="idle", pending=True, task_count=1), env)
+        assert len(read_calls(log_path)) == 1
+
+        run_statusline(base_payload(agent_state="idle", pending=None, task_count=1), env)
+        calls = read_calls(log_path)
+        assert len(calls) == 3, calls
+        assert "mark-notification-read" in calls[1]["args"], calls[1]
+        assert calls[2]["args"][-2:] == ["antigravity", "prompt-submit"], calls[2]
+
+    # Part B: `tool_use` and `calling_tools` are treated as active states (no stop on clear)
+    for active_state in ("tool_use", "calling_tools"):
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            my_pid = str(os.getpid())
+            env, log_path, _ = make_env(tmp, owner_pid=my_pid)
+            run_statusline(base_payload(agent_state="idle", pending=True), env)
+            run_statusline(base_payload(agent_state=active_state, pending=None), env)
+            calls = read_calls(log_path)
+            assert len(calls) == 3, (active_state, calls)
+            assert calls[2]["args"][-2:] == ["antigravity", "prompt-submit"], (active_state, calls[2])
+
+    # Part C: camelCase `toolConfirmationPending` and blocked `agent_state` also raise Ruby
+    for variant in (
+        {**base_payload(agent_state="idle", pending=None), "toolConfirmationPending": True},
+        base_payload(agent_state="permission", pending=None),
+    ):
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            my_pid = str(os.getpid())
+            env, log_path, _ = make_env(tmp, owner_pid=my_pid)
+            run_statusline(variant, env)
+            calls = read_calls(log_path)
+            assert len(calls) == 1, (variant, calls)
+            assert calls[0]["args"][-2:] == ["antigravity", "notification"], calls[0]
+
+
 def main() -> None:
     tests = [
         test_steady_state_no_io,
@@ -665,6 +708,7 @@ def main() -> None:
         test_bridge_clobber_triggers_reraise,
         test_conv_switch_retains_failed_stop_and_never_substitutes_dead_pid,
         test_fast_clear_edge_while_raise_inflight_still_reconciles,
+        test_background_task_and_tool_use_stay_working_after_confirm_clear,
     ]
     for t in tests:
         t()

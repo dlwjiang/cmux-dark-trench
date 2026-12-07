@@ -277,9 +277,9 @@ def get_theme(light: bool) -> dict:
 
 def state_dot(agent_state: str, is_fast: bool, family: str, accent: str, theme: dict) -> str:
     st = (agent_state or "").strip().lower()
-    if st in ("thinking", "running", "tool_call", "working", "streaming", "generating"):
+    if st in ACTIVE_AGENT_STATES:
         return f"{BOLD}{accent}◈{RESET}"
-    if st in ("waiting", "permission", "blocked", "approval"):
+    if st in BLOCKED_AGENT_STATES:
         return f"{BOLD}{theme['warn']}◉{RESET}"
     if is_fast or family == "idle":
         return f"{accent}○"
@@ -636,7 +636,7 @@ def render_status(payload: dict, args: argparse.Namespace) -> str:
 def render_title(payload: dict) -> str:
     name, effort_label, effort_level, family, _ = parse_model(payload.get("model"))
     st = (payload.get("agent_state") or "").strip().lower()
-    active = st in ("thinking", "running", "tool_call", "working", "streaming", "generating")
+    active = _is_active_work(st, _extract_task_count(payload))
 
     glyph = "◈" if active else ("◆" if (family == "carbon" or effort_level >= 4) else "●")
     tag = f"{name} ({effort_label})" if effort_label else name
@@ -668,10 +668,39 @@ ACTIVE_AGENT_STATES = {
     "thinking",
     "running",
     "tool_call",
+    "tool_use",
+    "calling_tools",
     "working",
     "streaming",
     "generating",
 }
+
+BLOCKED_AGENT_STATES = {
+    "waiting",
+    "permission",
+    "blocked",
+    "approval",
+}
+
+
+def _extract_task_count(payload: dict) -> int:
+    for key in ("task_count", "taskCount"):
+        val = payload.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            return val
+    return 0
+
+
+def _is_active_work(agent_state: str, task_count: int = 0) -> bool:
+    return (agent_state in ACTIVE_AGENT_STATES) or (task_count > 0)
+
+
+def _is_confirmation_pending(payload: dict, agent_state: str) -> bool:
+    if payload.get("tool_confirmation_pending") is True:
+        return True
+    if payload.get("toolConfirmationPending") is True:
+        return True
+    return agent_state in BLOCKED_AGENT_STATES
 
 AGY_PROCESS_NAMES = {
     "agy",
@@ -1144,7 +1173,8 @@ def _sync_cmux_confirm_worker(surface_id: str) -> None:
             obs_conv = str(obs.get("convId") or "").strip()
             obs_cwd = str(obs.get("cwd") or "").strip()
             agent_state = str(obs.get("agentState") or "").strip().lower()
-            is_active = agent_state in ACTIVE_AGENT_STATES
+            task_count = _extract_task_count(obs)
+            is_active = _is_active_work(agent_state, task_count)
             obs_ts = _as_float(obs.get("obsTs"))
 
             applied = bool(state.get("appliedPending"))
@@ -1378,7 +1408,8 @@ def _sync_cmux_confirm_worker(surface_id: str) -> None:
                         _write_json_atomic(state_path, state)
                         continue
                     agent_state = str(fresh_obs.get("agentState") or "").strip().lower()
-                    is_active = agent_state in ACTIVE_AGENT_STATES
+                    task_count = _extract_task_count(fresh_obs)
+                    is_active = _is_active_work(agent_state, task_count)
                     obs_cwd = str(fresh_obs.get("cwd") or obs_cwd).strip()
                     obs = fresh_obs
 
@@ -1493,10 +1524,11 @@ def sync_cmux_confirmation(payload: dict, payload_valid: bool) -> None:
     if not surface_id:
         return
 
-    is_pending = payload.get("tool_confirmation_pending") is True
-    conv_id = _extract_conv_id(payload)
     agent_state = str(payload.get("agent_state") or "").strip().lower()
-    is_active = agent_state in ACTIVE_AGENT_STATES
+    task_count = _extract_task_count(payload)
+    is_pending = _is_confirmation_pending(payload, agent_state)
+    conv_id = _extract_conv_id(payload)
+    is_active = _is_active_work(agent_state, task_count)
 
     obs_path = _confirm_obs_path(surface_id)
     state_path = _confirm_state_path(surface_id)
@@ -1513,6 +1545,8 @@ def sync_cmux_confirmation(payload: dict, payload_valid: bool) -> None:
 
     prev_pending = bool(obs.get("pending")) if obs else bool(state.get("appliedPending"))
     prev_agent_state = str(obs.get("agentState") or "").strip().lower()
+    prev_task_count = _extract_task_count(obs)
+    prev_was_active = _is_active_work(prev_agent_state, prev_task_count)
     prev_conv = str(obs.get("convId") or state.get("appliedConvId") or "").strip()
     applied = bool(state.get("appliedPending"))
     applied_conv = str(state.get("appliedConvId") or "").strip()
@@ -1529,6 +1563,7 @@ def sync_cmux_confirmation(payload: dict, payload_valid: bool) -> None:
         (not obs)
         or (is_pending != prev_pending)
         or (agent_state != prev_agent_state)
+        or (task_count != prev_task_count)
         or (effective_conv != prev_conv)
     )
 
@@ -1550,7 +1585,7 @@ def sync_cmux_confirmation(payload: dict, payload_valid: bool) -> None:
     )
     urgent_change = (
         pending_edge
-        or (need_settle and is_active and prev_agent_state not in ACTIVE_AGENT_STATES)
+        or (need_settle and is_active and not prev_was_active)
         or (conv_switched and (applied or need_mark_read or need_settle or is_pending))
         or clobbered
         or idle_settle_due
@@ -1569,6 +1604,7 @@ def sync_cmux_confirmation(payload: dict, payload_valid: bool) -> None:
     new_obs = {
         "pending": is_pending,
         "agentState": agent_state,
+        "taskCount": task_count,
         "convId": effective_conv,
         "cwd": cwd or str(obs.get("cwd") or ""),
         "ownerPid": owner_pid,
@@ -1587,6 +1623,49 @@ def sync_cmux_confirmation(payload: dict, payload_valid: bool) -> None:
         return
 
     _spawn_detached("--cmux-sync-surface", surface_id, owner_pid=owner_pid)
+
+
+def _maybe_log_debug_payload(payload: dict, payload_valid: bool, args: argparse.Namespace) -> None:
+    """Opt-in diagnostic logger for raw statusLine payloads (zero I/O unless enabled)."""
+    cache_dir = _cmux_cache_dir()
+    env_on = os.environ.get("AGY_STATUSLINE_DEBUG_LOG", "").strip() == "1"
+    flag_path = os.path.join(cache_dir, "statusline-debug.enabled") if cache_dir else ""
+    if not env_on and not (flag_path and os.path.exists(flag_path)):
+        return
+    if not cache_dir:
+        return
+    log_path = os.path.join(cache_dir, "statusline-debug.jsonl")
+    try:
+        if os.path.exists(log_path) and os.path.getsize(log_path) >= 128 * 1024:
+            os.replace(log_path, log_path + ".1")
+        scalars = {}
+        for k, v in payload.items():
+            if isinstance(v, (bool, int, float, type(None))):
+                scalars[k] = v
+            elif isinstance(v, str):
+                scalars[k] = v[:80]
+            elif isinstance(v, dict):
+                scalars[k] = list(v.keys())[:12]
+            elif isinstance(v, list):
+                scalars[k] = f"list[{len(v)}]"
+        rec = {
+            "ts": round(time.time(), 3),
+            "surf": os.environ.get("CMUX_SURFACE_ID", "")[:8],
+            "ws": os.environ.get("CMUX_WORKSPACE_ID", "")[:8],
+            "pid": os.getpid(),
+            "ppid": os.getppid(),
+            "valid": payload_valid,
+            "noConfirmFlag": bool(getattr(args, "no_cmux_confirm", False)),
+            "noConfirmEnv": os.environ.get("AGY_STATUSLINE_NO_CMUX_CONFIRM", ""),
+            "bridgeDisabled": os.environ.get("AGY_CMUX_BRIDGE_DISABLED", ""),
+            "keys": sorted(payload.keys()),
+            "scalars": scalars,
+        }
+        fd = os.open(log_path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, separators=(",", ":")) + "\n")
+    except Exception:
+        pass
 
 
 def main() -> None:
@@ -1640,6 +1719,7 @@ def main() -> None:
 
     print(render_status(payload, args))
     sys.stdout.flush()
+    _maybe_log_debug_payload(payload, payload_valid, args)
     if not args.no_cmux_confirm:
         try:
             sync_cmux_confirmation(payload, payload_valid)
