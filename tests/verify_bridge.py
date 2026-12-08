@@ -226,11 +226,14 @@ def test_subagent_ignored_for_title_and_stop():
 
 def test_stop_allowlist():
     settle_reasons = [
-        "", "UNSPECIFIED", "USER_CANCELED", "ERROR", "TERMINAL_CUSTOM_HOOK",
+        "", "UNSPECIFIED", "USER_CANCELED", "ERROR",
         "MAX_INVOCATIONS", "MAX_FORCED_INVOCATIONS", "MAX_TOKEN_BUDGET_EXCEEDED",
         "TERMINAL_STEP_TYPE", "HALTED_STEP", "UNKNOWN_REASON",
     ]
-    suppress_reasons = ["NO_TOOL_CALL", "EARLY_CONTINUE", "CHAINED", "INJECTED_RESPONSE"]
+    suppress_reasons = [
+        "NO_TOOL_CALL", "EARLY_CONTINUE", "CHAINED", "INJECTED_RESPONSE",
+        "TERMINAL_CUSTOM_HOOK",
+    ]
 
     # Non-allowlisted reasons ALWAYS forward stop to cmux even if fullyIdle=False
     for reason in settle_reasons:
@@ -239,6 +242,13 @@ def test_stop_allowlist():
             run_bridge("stop", {"conversationId": "c1", "terminationReason": reason, "fullyIdle": False, "cwd": "/tmp"}, env)
             cmds = [" ".join(c["args"][2:]) for c in read_calls(log_path)]
             assert cmds == ["hooks enqueue antigravity stop"], f"Expected settle stop for {reason!r}, got {cmds}"
+
+    # Error on TERMINAL_CUSTOM_HOOK settles to idle even with fullyIdle=False
+    with tempfile.TemporaryDirectory(dir="/tmp") as td:
+        env, log_path = make_env(td)
+        run_bridge("stop", {"conversationId": "c1", "terminationReason": "TERMINAL_CUSTOM_HOOK", "fullyIdle": False, "error": "hook failed", "cwd": "/tmp"}, env)
+        cmds = [" ".join(c["args"][2:]) for c in read_calls(log_path)]
+        assert cmds == ["hooks enqueue antigravity stop"], f"Expected settle stop on error, got {cmds}"
 
     # Omitted fullyIdle forwards stop even for NO_TOOL_CALL
     with tempfile.TemporaryDirectory(dir="/tmp") as td:

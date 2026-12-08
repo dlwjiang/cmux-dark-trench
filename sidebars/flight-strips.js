@@ -11,7 +11,8 @@
 // Color semantics:
 //   Ruby Red      = Hard-blocked waiting for approval (agent.status === "needs_input")
 //   cmux Blue     = Unread / needs attention (workspace.unread > 0, synced with cmux)
-//   Amber Gold    = Working / loading (agent.status === "working")
+//   Yellow        = Active multi-worker swarm (agent.status === "working" + swarm×N)
+//   Amber Gold    = Working / loading single agent (agent.status === "working")
 //   Emerald Green = Ready / idle agent
 //   Amethyst      = Shell actively listening on a server port (< 49152)
 //   Dim Grey      = Idle plain shell
@@ -26,6 +27,8 @@
 const USE_GLASS_SURFACE = true;
 
 const WORK_COLOR = "#F5A524";
+const SWARM_COLOR = "#FACC15";
+const SWARM_TITLE_PREFIX_RE = /^⚡(\d+)\s*·\s*(.*)$/;
 
 const COLORS = {
   // Hard-blocked (permission / approval gate)
@@ -43,6 +46,10 @@ const COLORS = {
   attnCardHover: "#5E9EFF20",
   attnCardBorder: "#5E9EFF42",
   attnPillHover: "#5E9EFF2C",
+
+  // Active multi-worker swarm
+  swarm: SWARM_COLOR,
+  swarmPillHover: "#FACC152E",
 
   // Working / loading
   work: WORK_COLOR,
@@ -245,8 +252,27 @@ function pickBetterAgent(prev, cur) {
   return curTs >= prevTs ? cur : prev;
 }
 
+function parseSwarmTitle(rawTitle) {
+  const raw = String(rawTitle || "").trim();
+  const m = raw.match(SWARM_TITLE_PREFIX_RE);
+  if (!m) return { count: 0, title: raw };
+  const count = Number.parseInt(m[1], 10);
+  return {
+    count: Number.isFinite(count) && count > 0 ? count : 0,
+    title: String(m[2] || "").trim(),
+  };
+}
+
+function detectSwarmCount(agent, tab) {
+  const fromTab = parseSwarmTitle(tab?.title).count;
+  const fromAgent = parseSwarmTitle(agent?.title).count;
+  const nativeRunning = list(agent?.children).filter((c) => c && c.running).length;
+  const fromNative = nativeRunning >= 2 ? nativeRunning : 0;
+  return Math.max(fromTab, fromAgent, fromNative);
+}
+
 function tabMatchesAgentCli(tab, agent) {
-  const title = String(tab?.title || "").trim().toLowerCase();
+  const title = parseSwarmTitle(tab?.title).title.toLowerCase();
   if (!title) return false;
   const firstToken = title.split(/\s+/)[0];
   const kind = canonicalAgentKind(agent);
@@ -370,7 +396,7 @@ function serverPortsOf(tab) {
 }
 
 function stripTextNoise(raw) {
-  return String(raw || "")
+  return parseSwarmTitle(raw).title
     .replace(/^(antigravity|claude|codex|opencode|pi|gemini|cursor)\s*[·:\-–]\s*/i, "")
     .replace(/^#+\s+/, "")
     .replace(/\*\*/g, "")
@@ -408,8 +434,8 @@ function isGenericCliTabTitle(rawTitle) {
 }
 
 function extractDescriptiveTabTitle(tab) {
-  const raw = String(tab?.title || "").trim();
-  if (!raw || isPlainShellTitle(tab) || isGenericCliTabTitle(raw)) return "";
+  const raw = parseSwarmTitle(tab?.title).title;
+  if (!raw || isPlainShellTitle({ title: raw }) || isGenericCliTabTitle(raw)) return "";
 
   // If a statusline-style title is used ("● Neon (high) · Project — Session Title"),
   // prefer the session title after the em-dash.
@@ -710,6 +736,9 @@ function buildWorkspaceModel(w, index, now) {
     const elapsed = since !== null && now > 0 ? fmtElapsed(now - since) : "";
     const idleAge = lastTs > 0 && now > 0 ? fmtIdleAge(now - lastTs) : "";
 
+    const swarmCount = status === "work" ? detectSwarmCount(agent, tab) : 0;
+    const isSwarm = status === "work" && swarmCount > 0;
+
     let rightText = "shell";
     let rightColor = "quaternary";
     let rightHoverBg = COLORS.shellPillHover;
@@ -725,6 +754,13 @@ function buildWorkspaceModel(w, index, now) {
       ledColor = COLORS.blocked;
       labelColor = "primary";
       focusBorderColor = COLORS.blocked;
+    } else if (isSwarm) {
+      rightText = elapsed ? "swarm×" + swarmCount + " · " + elapsed : "swarm×" + swarmCount;
+      rightColor = COLORS.swarm;
+      rightHoverBg = COLORS.swarmPillHover;
+      ledColor = COLORS.swarm;
+      labelColor = "primary";
+      focusBorderColor = COLORS.swarm;
     } else if (status === "work") {
       rightText = elapsed ? "running · " + elapsed : "running";
       rightColor = COLORS.work;
@@ -774,6 +810,8 @@ function buildWorkspaceModel(w, index, now) {
       surfaceId: focusTarget,
       status,
       isAgent: hasAgent,
+      swarmCount,
+      isSwarm,
       focused: !!(tab && tab.focused && selected),
       label,
       monoLabel,
@@ -812,10 +850,15 @@ function buildWorkspaceModel(w, index, now) {
     });
   }
 
-  // Sort: blocked -> work -> attn -> idle -> unknown -> serving shells -> idle shells (preserving tab order within tier)
+  // Sort: blocked -> work (largest swarm first) -> attn -> idle -> unknown -> serving shells -> idle shells (preserving tab order within tier)
   const tier = { blocked: 0, work: 1, attn: 2, idle: 3, unknown: 4, serving: 5, shell: 6 };
   const indexed = allSurfaces.map((s, order) => ({ s, order }));
-  indexed.sort((a, b) => (tier[a.s.status] - tier[b.s.status]) || (a.order - b.order));
+  indexed.sort(
+    (a, b) =>
+      (tier[a.s.status] - tier[b.s.status]) ||
+      ((b.s.swarmCount || 0) - (a.s.swarmCount || 0)) ||
+      (a.order - b.order)
+  );
   const sortedSurfaces = indexed.map((x) => x.s);
 
   const agentSurfaces = sortedSurfaces.filter((s) => s.isAgent);
@@ -913,7 +956,7 @@ function surfaceMicroRow(s) {
       .font(10)
       .monospaced()
       .weight(() => (
-        s().status === "blocked" || s().status === "attn" || s().status === "serving"
+        s().status === "blocked" || s().isSwarm || s().status === "attn" || s().status === "serving"
           ? "semibold"
           : "regular"
       ))

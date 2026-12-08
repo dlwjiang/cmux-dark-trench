@@ -13,18 +13,23 @@ import re
 from typing import Any
 
 # Only suppress `Stop` when agy explicitly signals `"fullyIdle": false` AND
-# terminated with a safe continuation reason (background tasks / subagents
-# still running). Omitted `fullyIdle`, `fullyIdle: true`, terminal limits,
-# errors, USER_CANCELED, TERMINAL_CUSTOM_HOOK, and UNSPECIFIED settle to idle.
+# terminated with a safe continuation reason (background tasks, subagents, or
+# `/swarm` coordinator `SwarmWait` via `TERMINAL_CUSTOM_HOOK` still running)
+# without an error. Omitted `fullyIdle`, `fullyIdle: true`, errors, terminal
+# limits, USER_CANCELED, and UNSPECIFIED settle to idle.
 STOP_CONTINUE_REASONS = frozenset({
     "NO_TOOL_CALL",
     "EARLY_CONTINUE",
     "CHAINED",
     "INJECTED_RESPONSE",
+    "TERMINAL_CUSTOM_HOOK",
 })
 
 PENDING_ASK_TTL_SECS = 24 * 3600
 MAX_PENDING_ASKS = 64
+ACTIVE_WORKER_TTL_SECS = 4 * 3600
+MAX_ACTIVE_WORKERS = 64
+WORKER_HEARTBEAT_REFRESH_SECS = 60.0
 
 TRIVIAL_PROMPTS = frozenset({
     "hi", "hey", "hello", "yo", "sup", "test", "testing", "ping",
@@ -109,6 +114,40 @@ def remove_pending_asks_for_conv(
     return remaining, removed_any
 
 
+def prune_active_workers(raw: object, now: float) -> dict[str, float]:
+    if not isinstance(raw, dict):
+        return {}
+    kept: list[tuple[float, str]] = []
+    for key, val in raw.items():
+        if not isinstance(key, str) or not key.strip():
+            continue
+        ts_f = float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else 0.0
+        if ts_f > 0 and now > 0 and (now - ts_f) > ACTIVE_WORKER_TTL_SECS:
+            continue
+        kept.append((ts_f or now, key.strip()))
+    kept.sort(key=lambda item: item[0])
+    if len(kept) > MAX_ACTIVE_WORKERS:
+        kept = kept[-MAX_ACTIVE_WORKERS:]
+    return {k: ts for ts, k in kept}
+
+
+def displayed_swarm_count(active_workers: dict[str, float], swarm_active: bool) -> int:
+    """Return the worker count badge to display (0 = normal single-agent running).
+
+    Multi-worker fan-outs (>=2 active workers) always surface as a swarm; once
+    a surface is in swarm mode (either >=2 concurrent workers or coordinator
+    parked via `SwarmWait`), a single remaining worker (`1`) stays visible as
+    the swarm winds down. A lone non-swarm subagent (e.g. a quick `research`
+    lookup) returns 0 so it doesn't falsely rebrand the tab as a swarm.
+    """
+    n = len(active_workers)
+    if n >= 2:
+        return n
+    if n == 1 and swarm_active:
+        return 1
+    return 0
+
+
 @dataclass(frozen=True)
 class SurfaceState:
     phase: str = "none"
@@ -117,6 +156,8 @@ class SurfaceState:
     last_event: str = ""
     ts: float = 0.0
     unread: bool = False
+    active_workers: dict[str, float] = field(default_factory=dict)
+    swarm_active: bool = False
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any] | None, now: float) -> "SurfaceState":
@@ -136,6 +177,11 @@ class SurfaceState:
             else:
                 phase = "none"
         pending = prune_pending_asks(raw.get("pendingAsks"), now)
+        workers = prune_active_workers(raw.get("activeWorkers"), now)
+        swarm_active = bool(raw.get("swarmActive"))
+        if phase not in ("working", "blocked"):
+            workers = {}
+            swarm_active = False
         ts_raw = raw.get("ts")
         ts_val = float(ts_raw) if isinstance(ts_raw, (int, float)) else 0.0
         unread_val = bool(raw.get("unread"))
@@ -146,6 +192,8 @@ class SurfaceState:
             last_event=str(raw.get("event") or "").strip(),
             ts=ts_val,
             unread=unread_val,
+            active_workers=workers,
+            swarm_active=swarm_active,
         )
 
     def to_dict(self, extra: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -156,6 +204,9 @@ class SurfaceState:
             "pendingAsks": self.pending_asks,
             "askPending": bool(self.pending_asks),
             "unread": self.unread,
+            "activeWorkers": self.active_workers,
+            "swarmActive": self.swarm_active,
+            "swarmCount": displayed_swarm_count(self.active_workers, self.swarm_active),
             "ts": self.ts,
         }
         if extra:
@@ -207,6 +258,9 @@ def step(
     now = ext.now
     subagent = is_subagent_payload(payload)
     pending = prune_pending_asks(state.pending_asks, now)
+    prev_displayed = displayed_swarm_count(state.active_workers, state.swarm_active)
+    workers = prune_active_workers(state.active_workers, now) if state.phase in ("working", "blocked") else {}
+    swarm_active = state.swarm_active if state.phase in ("working", "blocked") else False
 
     # ------------------------------------------------------------------
     # 1. PreAsk (allowed for both root and child subagents)
@@ -254,6 +308,8 @@ def step(
             last_event="PreAsk",
             ts=now,
             unread=True,
+            active_workers=workers,
+            swarm_active=swarm_active,
         )
         return TransitionResult(
             state=next_state,
@@ -291,6 +347,8 @@ def step(
                 last_event="PostAsk",
                 ts=now,
                 unread=True,
+                active_workers=workers,
+                swarm_active=swarm_active,
             )
             return TransitionResult(state=next_state, actions=(), note="ask-still-pending")
 
@@ -309,11 +367,19 @@ def step(
                 last_event="PostAsk",
                 ts=now,
                 unread=True,
+                active_workers=workers,
+                swarm_active=swarm_active,
             )
             return TransitionResult(state=next_state, actions=tuple(actions), note="ask-handed-to-confirm")
 
         # Tool errored / cancelled -> clear unread without synthesizing `working`.
         if payload.get("error"):
+            err_actions: list[Action] = [Action("mark_surface_read")]
+            if prev_displayed > 0:
+                err_actions.append(Action("sync_swarm_title", {
+                    "convId": root_conv or state.conv_id,
+                    "count": 0,
+                }))
             next_state = SurfaceState(
                 phase="idle",
                 conv_id=root_conv or state.conv_id,
@@ -321,10 +387,12 @@ def step(
                 last_event="PostAsk",
                 ts=now,
                 unread=False,
+                active_workers={},
+                swarm_active=False,
             )
             return TransitionResult(
                 state=next_state,
-                actions=(Action("mark_surface_read"),),
+                actions=tuple(err_actions),
                 note="ask-cancelled",
             )
 
@@ -342,6 +410,8 @@ def step(
             last_event="PostAsk",
             ts=now,
             unread=False,
+            active_workers=workers,
+            swarm_active=swarm_active,
         )
         return TransitionResult(
             state=next_state,
@@ -358,10 +428,142 @@ def step(
         )
 
     # ------------------------------------------------------------------
-    # All remaining lifecycle hooks are ROOT-ONLY. Subagents are strictly
-    # isolated and must never mutate root phase, unread, title, or cmux.
+    # Subagent non-ask hooks: NEVER mutate root phase, conv_id, pending_asks,
+    # or unread, and NEVER emit cmux lifecycle hooks. Only track active worker
+    # count for the live root conversation while root is working/blocked.
     # ------------------------------------------------------------------
     if subagent:
+        if state.phase not in ("working", "blocked"):
+            return TransitionResult(state=state, actions=(), note="ignored-subagent", persist=False)
+
+        own_conv = effective_conv_id(payload, prefer_root=False)
+        root_conv = effective_conv_id(payload, prefer_root=True)
+        if not own_conv or (state.conv_id and own_conv == state.conv_id):
+            return TransitionResult(state=state, actions=(), note="ignored-subagent", persist=False)
+        if state.conv_id and root_conv and root_conv != state.conv_id:
+            return TransitionResult(state=state, actions=(), note="ignored-subagent", persist=False)
+
+        target_root = state.conv_id or root_conv
+
+        if mode == "pre-invocation":
+            prev_ts = workers.get(own_conv)
+            if prev_ts is not None and (now - prev_ts) < WORKER_HEARTBEAT_REFRESH_SECS:
+                next_displayed = displayed_swarm_count(workers, swarm_active)
+                if next_displayed == prev_displayed:
+                    return TransitionResult(state=state, actions=(), note="ignored-subagent", persist=False)
+
+            new_workers = dict(workers)
+            new_workers[own_conv] = now
+            new_workers = prune_active_workers(new_workers, now)
+            new_swarm_active = swarm_active or (len(new_workers) >= 2)
+            next_displayed = displayed_swarm_count(new_workers, new_swarm_active)
+            sub_actions: tuple[Action, ...] = (
+                (Action("sync_swarm_title", {"convId": target_root, "count": next_displayed}),)
+                if next_displayed != prev_displayed
+                else ()
+            )
+            next_state = SurfaceState(
+                phase=state.phase,
+                conv_id=state.conv_id,
+                pending_asks=pending,
+                last_event=state.last_event,
+                ts=state.ts,
+                unread=state.unread,
+                active_workers=new_workers,
+                swarm_active=new_swarm_active,
+            )
+            return TransitionResult(
+                state=next_state,
+                actions=sub_actions,
+                note="subagent-worker-active" if prev_ts is None else "subagent-worker-heartbeat",
+                persist=True,
+            )
+
+        if mode == "stop":
+            sub_reason = str(payload.get("terminationReason") or "").strip()
+            sub_bg_active = payload.get("fullyIdle") is False and not bool(payload.get("error"))
+            if sub_bg_active and sub_reason in STOP_CONTINUE_REASONS:
+                # Worker yielded mid-turn for its own background command -> still running.
+                prev_ts = workers.get(own_conv)
+                if prev_ts is not None and (now - prev_ts) < WORKER_HEARTBEAT_REFRESH_SECS:
+                    return TransitionResult(state=state, actions=(), note="ignored-subagent", persist=False)
+                if prev_ts is None:
+                    return TransitionResult(state=state, actions=(), note="ignored-subagent", persist=False)
+                new_workers = dict(workers)
+                new_workers[own_conv] = now
+                next_state = SurfaceState(
+                    phase=state.phase,
+                    conv_id=state.conv_id,
+                    pending_asks=pending,
+                    last_event=state.last_event,
+                    ts=state.ts,
+                    unread=state.unread,
+                    active_workers=new_workers,
+                    swarm_active=swarm_active,
+                )
+                return TransitionResult(
+                    state=next_state,
+                    actions=(),
+                    note="subagent-worker-yield",
+                    persist=True,
+                )
+
+            if own_conv not in workers:
+                return TransitionResult(state=state, actions=(), note="ignored-subagent", persist=False)
+
+            new_workers = dict(workers)
+            new_workers.pop(own_conv, None)
+            next_displayed = displayed_swarm_count(new_workers, swarm_active)
+            sub_actions = (
+                (Action("sync_swarm_title", {"convId": target_root, "count": next_displayed}),)
+                if next_displayed != prev_displayed
+                else ()
+            )
+            next_state = SurfaceState(
+                phase=state.phase,
+                conv_id=state.conv_id,
+                pending_asks=pending,
+                last_event=state.last_event,
+                ts=state.ts,
+                unread=state.unread,
+                active_workers=new_workers,
+                swarm_active=swarm_active,
+            )
+            return TransitionResult(
+                state=next_state,
+                actions=sub_actions,
+                note="subagent-worker-done",
+                persist=True,
+            )
+
+        if mode == "session-end":
+            if own_conv not in workers:
+                return TransitionResult(state=state, actions=(), note="ignored-subagent", persist=False)
+            new_workers = dict(workers)
+            new_workers.pop(own_conv, None)
+            next_displayed = displayed_swarm_count(new_workers, swarm_active)
+            sub_actions = (
+                (Action("sync_swarm_title", {"convId": target_root, "count": next_displayed}),)
+                if next_displayed != prev_displayed
+                else ()
+            )
+            next_state = SurfaceState(
+                phase=state.phase,
+                conv_id=state.conv_id,
+                pending_asks=pending,
+                last_event=state.last_event,
+                ts=state.ts,
+                unread=state.unread,
+                active_workers=new_workers,
+                swarm_active=swarm_active,
+            )
+            return TransitionResult(
+                state=next_state,
+                actions=sub_actions,
+                note="subagent-worker-ended",
+                persist=True,
+            )
+
         return TransitionResult(state=state, actions=(), note="ignored-subagent", persist=False)
 
     conv_id = effective_conv_id(payload)
@@ -370,6 +572,10 @@ def step(
     # 3. SessionStart (root only)
     # ------------------------------------------------------------------
     if mode == "session-start":
+        start_actions: list[Action] = []
+        if prev_displayed > 0:
+            start_actions.append(Action("sync_swarm_title", {"convId": state.conv_id or conv_id, "count": 0}))
+        start_actions.append(Action("cmux_session_start", {"payload": payload}))
         next_state = SurfaceState(
             phase="idle",
             conv_id=conv_id or state.conv_id,
@@ -377,10 +583,12 @@ def step(
             last_event="SessionStart",
             ts=now,
             unread=False,
+            active_workers={},
+            swarm_active=False,
         )
         return TransitionResult(
             state=next_state,
-            actions=(Action("cmux_session_start", {"payload": payload}),),
+            actions=tuple(start_actions),
             note="session-started",
         )
 
@@ -393,6 +601,14 @@ def step(
         prompt = clean_prompt_title(payload.get("lastUserInput") or "")
         inv_num = payload.get("invocationNum")
 
+        same_active_conv = (
+            state.phase in ("working", "blocked")
+            and (not conv_id or not state.conv_id or conv_id == state.conv_id)
+        )
+        next_workers = workers if same_active_conv else {}
+        next_swarm_active = swarm_active if same_active_conv else False
+        next_displayed = displayed_swarm_count(next_workers, next_swarm_active)
+
         # Keep Ruby intact when a child ask or statusline tool confirmation is open.
         if remaining_asks or ext.has_statusline_confirm:
             if ext.needs_pid_heal:
@@ -400,7 +616,15 @@ def step(
             if ext.has_statusline_confirm and not ext.statusline_confirm_applied:
                 actions.append(Action("promote_statusline_confirm", {"cwd": ext.cwd, "convId": conv_id}))
             if prompt:
-                actions.append(Action("update_tab_title", {"convId": conv_id, "prompt": prompt, "invNum": inv_num}))
+                actions.append(Action("update_tab_title", {
+                    "convId": conv_id,
+                    "prompt": prompt,
+                    "invNum": inv_num,
+                    "swarmCount": next_displayed,
+                    "forceSwarmSync": next_displayed != prev_displayed,
+                }))
+            elif next_displayed != prev_displayed:
+                actions.append(Action("sync_swarm_title", {"convId": conv_id or state.conv_id, "count": next_displayed}))
             next_state = SurfaceState(
                 phase="blocked",
                 conv_id=conv_id or state.conv_id,
@@ -408,6 +632,8 @@ def step(
                 last_event="PreInvocation",
                 ts=now,
                 unread=True if (remaining_asks or ext.has_statusline_confirm) else state.unread,
+                active_workers=next_workers,
+                swarm_active=next_swarm_active,
             )
             return TransitionResult(state=next_state, actions=tuple(actions), note="pre-invocation-preserved-blocked")
 
@@ -422,7 +648,15 @@ def step(
                 "convId": conv_id,
             }))
         if prompt:
-            actions.append(Action("update_tab_title", {"convId": conv_id, "prompt": prompt, "invNum": inv_num}))
+            actions.append(Action("update_tab_title", {
+                "convId": conv_id,
+                "prompt": prompt,
+                "invNum": inv_num,
+                "swarmCount": next_displayed,
+                "forceSwarmSync": next_displayed != prev_displayed,
+            }))
+        elif next_displayed != prev_displayed:
+            actions.append(Action("sync_swarm_title", {"convId": conv_id or state.conv_id, "count": next_displayed}))
 
         next_state = SurfaceState(
             phase="working",
@@ -431,6 +665,8 @@ def step(
             last_event="PreInvocation",
             ts=now,
             unread=False,
+            active_workers=next_workers,
+            swarm_active=next_swarm_active,
         )
         return TransitionResult(state=next_state, actions=tuple(actions), note="pre-invocation-working")
 
@@ -449,6 +685,8 @@ def step(
             last_event="Notification",
             ts=now,
             unread=True,
+            active_workers=workers if next_phase in ("working", "blocked") else {},
+            swarm_active=swarm_active if next_phase in ("working", "blocked") else False,
         )
         return TransitionResult(
             state=next_state,
@@ -463,6 +701,7 @@ def step(
         remaining_asks, had_own_ask = remove_pending_asks_for_conv(pending, conv_id)
         termination_reason = str(payload.get("terminationReason") or "").strip()
         is_bg_active = payload.get("fullyIdle") is False
+        has_error = bool(payload.get("error"))
         extra = {
             "fullyIdle": payload.get("fullyIdle"),
             "terminationReason": termination_reason,
@@ -478,6 +717,8 @@ def step(
                 last_event="StopSuppressed",
                 ts=now,
                 unread=True,
+                active_workers=workers,
+                swarm_active=swarm_active,
             )
             return TransitionResult(
                 state=next_state,
@@ -498,6 +739,8 @@ def step(
                 last_event="StopSuppressed",
                 ts=now,
                 unread=True,
+                active_workers=workers,
+                swarm_active=swarm_active,
             )
             return TransitionResult(
                 state=next_state,
@@ -506,13 +749,22 @@ def step(
                 state_extra=extra,
             )
 
-        # Guard C: Intermediate turn yield (`fullyIdle: false` + continuation reason)
-        # -> SUPPRESS completely. cmux never sees Stop, never flashes blue,
-        # never writes agent.turn.completed, never orphans w.unread.
-        if is_bg_active and termination_reason in STOP_CONTINUE_REASONS:
+        # Guard C: Intermediate turn yield (`fullyIdle: false` + safe continuation
+        # reason such as NO_TOOL_CALL or `/swarm` SwarmWait TERMINAL_CUSTOM_HOOK,
+        # with no error) -> SUPPRESS completely. cmux never sees Stop, never
+        # flashes blue, never writes agent.turn.completed, never orphans w.unread.
+        if is_bg_active and not has_error and termination_reason in STOP_CONTINUE_REASONS:
             actions = []
             if had_own_ask or state.unread:
                 actions.append(Action("mark_surface_read"))
+            next_swarm_active = (
+                swarm_active
+                or (termination_reason == "TERMINAL_CUSTOM_HOOK")
+                or (len(workers) >= 2)
+            )
+            next_displayed = displayed_swarm_count(workers, next_swarm_active)
+            if next_displayed != prev_displayed:
+                actions.append(Action("sync_swarm_title", {"convId": conv_id or state.conv_id, "count": next_displayed}))
             next_state = SurfaceState(
                 phase="working",
                 conv_id=conv_id or state.conv_id,
@@ -520,6 +772,8 @@ def step(
                 last_event="StopSuppressed",
                 ts=now,
                 unread=False,
+                active_workers=workers,
+                swarm_active=next_swarm_active,
             )
             return TransitionResult(
                 state=next_state,
@@ -532,6 +786,8 @@ def step(
         actions = []
         if had_own_ask:
             actions.append(Action("mark_surface_read"))
+        if prev_displayed > 0:
+            actions.append(Action("sync_swarm_title", {"convId": conv_id or state.conv_id, "count": 0}))
         actions.append(Action("cmux_stop", {"payload": payload}))
         next_state = SurfaceState(
             phase="idle",
@@ -540,6 +796,8 @@ def step(
             last_event="Stop",
             ts=now,
             unread=True,
+            active_workers={},
+            swarm_active=False,
         )
         return TransitionResult(
             state=next_state,
@@ -567,6 +825,8 @@ def step(
             last_event="SessionEnd",
             ts=now,
             unread=False,
+            active_workers={},
+            swarm_active=False,
         )
         return TransitionResult(
             state=next_state,

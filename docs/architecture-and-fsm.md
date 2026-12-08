@@ -82,7 +82,7 @@ sequenceDiagram
 
 ## 3. Formal 5-State Surface FSM (`sidebars/lib/bridge_fsm.py`)
 
-Every surface is modeled by an immutable `SurfaceState(phase, conv_id, pending_asks, last_event, ts, unread)` with exactly **5 phases**: `none`, `working`, `blocked`, `idle`, `ended`.
+Every surface is modeled by an immutable `SurfaceState(phase, conv_id, pending_asks, last_event, ts, unread, active_workers, swarm_active)` with exactly **5 phases**: `none`, `working`, `blocked`, `idle`, `ended`.
 
 ```mermaid
 stateDiagram-v2
@@ -111,7 +111,7 @@ stateDiagram-v2
 ```
 
 > [!IMPORTANT]
-> **Subagent Isolation Rule:** Any payload with `parentConversationId` (or `rootConversationId != conversationId`) is a **pure no-op** for `session-start`, `pre-invocation`, `notification`, `stop`, and `session-end` — returning `(state, actions=(), persist=False)`. Only `pre-ask` / `post-ask` correlate child questions by `toolCall.id` so a blocked subagent still surfaces Ruby Red `approve`.
+> **Subagent Isolation Rule:** Any payload with `parentConversationId` (or `rootConversationId != conversationId`) **never** mutates lifecycle fields (`phase`, `conv_id`, `pending_asks`, `unread`) and **never** emits lifecycle hooks (`cmux_session_start`, `cmux_prompt_submit`, `cmux_notification`, `cmux_stop`, `cmux_session_end`, `mark_surface_read`, `clear_tab_title`). When the root is inactive or belongs to a different `rootConversationId`, subagent non-ask hooks are a pure no-op (`persist=False`, `actions=()`). While the matching root is active, subagent `pre-invocation` / `stop` / `session-end` only track scoped `active_workers` and emit `sync_swarm_title` when the displayed swarm count changes. Only `pre-ask` / `post-ask` correlate child questions by `toolCall.id` so a blocked subagent still surfaces Ruby Red `approve`.
 
 ---
 
@@ -132,10 +132,10 @@ Instead of stacking more timers and heuristics, we **subtracted** moving parts a
 
 Checked on **every reachable state and transition** by `tests/test_bridge_fsm.py` and **every 2-surface workspace configuration (576 combos)** by `tests/test_flight_strips.mjs`:
 
-1. **`I1` (No Ghost Stop):** `Stop(fullyIdle=false)` with a continuation reason (`NO_TOOL_CALL`, `EARLY_CONTINUE`, `CHAINED`, `INJECTED_RESPONSE`) never emits `cmux_stop` and never flips `unread` from `false → true`.
-2. **`I2` (Subagent Isolation):** Subagent non-ask hooks never mutate `SurfaceState`, never persist, and emit `0` actions.
+1. **`I1` (No Ghost Stop):** `Stop(fullyIdle=false)` with a continuation reason (`NO_TOOL_CALL`, `EARLY_CONTINUE`, `CHAINED`, `INJECTED_RESPONSE`, `TERMINAL_CUSTOM_HOOK` for `SwarmWait`) and no error never emits `cmux_stop` and never flips `unread` from `false → true`.
+2. **`I2` (Subagent Isolation):** Subagent non-ask hooks never mutate lifecycle fields (`phase`, `conv_id`, `pending_asks`, `unread`), never emit lifecycle actions, are strict no-ops when the root is inactive or mismatched, and only emit `sync_swarm_title` when an active root's displayed swarm worker count changes.
 3. **`I3` (Ruby Protection):** While any correlated child ask or live statusline tool confirmation is open, `PreInvocation` and `Stop` never emit `cmux_stop`, `cmux_prompt_submit`, or `mark_surface_read`, and always preserve `phase == "blocked"`.
 4. **`I4` (Clean Working Entry):** Entering `working` from any root or `post-ask` transition always leaves `unread == false`.
 5. **`I5` (Stale End Isolation):** A `SessionEnd` for an older `conv_id` never modifies the active conversation or clears its tab title.
 6. **`I6` (UI No False Blame):** No row in `flight-strips.js` ever renders `attn` (`done`) unless its own tab has `hasUnread === true` AND `w.unread > 0`, and never while `working` or `needs_input`.
-7. **`I7` (UI Priority & Tier Order):** `needs_input` always renders `blocked`; `working` always renders `work`; rows stay monotonically sorted by priority tier (`blocked < work < attn < idle < unknown < serving < shell`).
+7. **`I7` (UI Priority & Tier Order):** `needs_input` always renders `blocked`; `working` always renders `work` (with multi-worker swarms rendered in Yellow `#FACC15` as `swarm×N · <age>` and sorted above single-agent `running` rows); rows stay monotonically sorted by priority tier (`blocked < work < attn < idle < unknown < serving < shell`).

@@ -184,6 +184,60 @@ const NOW = 1796621400;
   assert.equal(oldRow.rightText, "ready · 5h");
 }
 
+{
+  // Swarm worker count: yellow `swarm×8 · 1h`, strips `⚡8 · ` from label, sorts above single running,
+  // and NEVER overrides Ruby Red `blocked` or green `idle`.
+  const kansoSwarm = buildWorkspaceModel(
+    {
+      id: "ws-kanso",
+      title: "Kanso",
+      directory: "/Users/me/Documents/GitHub/RWKV",
+      selected: true,
+      unread: 0,
+      tabs: [
+        { surfaceId: "s-single", title: "single agent task", directory: "/Users/me/Documents/GitHub/RWKV", focused: false, hasUnread: false },
+        { surfaceId: "s-swarm", title: "⚡8 · on the deck complete page", directory: "/Users/me/Documents/GitHub/RWKV", focused: true, hasUnread: false },
+        { surfaceId: "s-blocked", title: "⚡4 · blocked swarm ask", directory: "/Users/me/Documents/GitHub/RWKV", focused: false, hasUnread: true },
+        { surfaceId: "s-idle-stale", title: "⚡3 · finished swarm", directory: "/Users/me/Documents/GitHub/RWKV", focused: false, hasUnread: false },
+      ],
+      agents: [
+        { id: "a1", surfaceId: "s-single", status: "working", sinceEpoch: NOW - 120, lastActivityAt: NOW - 5 },
+        { id: "a2", surfaceId: "s-swarm", status: "working", sinceEpoch: NOW - 4800, lastActivityAt: NOW - 10 },
+        { id: "a3", surfaceId: "s-blocked", status: "needs_input", sinceEpoch: NOW - 30, lastActivityAt: NOW - 30 },
+        { id: "a4", surfaceId: "s-idle-stale", status: "idle", lastActivityAt: NOW - 300 },
+      ],
+    },
+    2,
+    NOW
+  );
+  // Sort order: blocked -> swarm×8 -> single running -> idle
+  assert.deepEqual(
+    Array.from(kansoSwarm.agentSurfaces, (s) => s.surfaceId),
+    ["s-blocked", "s-swarm", "s-single", "s-idle-stale"]
+  );
+  const swarmRow = kansoSwarm.agentSurfaces.find((s) => s.surfaceId === "s-swarm");
+  assert.equal(swarmRow.status, "work");
+  assert.equal(swarmRow.isSwarm, true);
+  assert.equal(swarmRow.swarmCount, 8);
+  assert.equal(swarmRow.label, "on the deck complete page");
+  assert.equal(swarmRow.rightText, "swarm×8 · 1h");
+  assert.equal(swarmRow.rightColor, "#FACC15");
+  assert.equal(swarmRow.ledColor, "#FACC15");
+  assert.equal(swarmRow.focusBorderColor, "#FACC15");
+
+  const blockedRow = kansoSwarm.agentSurfaces.find((s) => s.surfaceId === "s-blocked");
+  assert.equal(blockedRow.status, "blocked");
+  assert.equal(blockedRow.isSwarm, false);
+  assert.equal(blockedRow.label, "blocked swarm ask");
+  assert.equal(blockedRow.rightColor, "#E5484D");
+
+  const idleRow = kansoSwarm.agentSurfaces.find((s) => s.surfaceId === "s-idle-stale");
+  assert.equal(idleRow.status, "idle");
+  assert.equal(idleRow.isSwarm, false);
+  assert.equal(idleRow.label, "finished swarm");
+  assert.equal(idleRow.rightText, "ready · 5m");
+}
+
 // ---------------------------------------------------------------------------
 // 2. Exhaustive property check: Invariants I6 (No False Blame) & I7 (Monotonicity)
 // ---------------------------------------------------------------------------

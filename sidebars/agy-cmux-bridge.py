@@ -43,6 +43,7 @@ from bridge_fsm import (  # noqa: E402
     Action,
     ExternalContext,
     SurfaceState,
+    displayed_swarm_count,
     effective_conv_id,
     is_subagent_payload,
     is_trivial_title,
@@ -518,8 +519,49 @@ def execute_heal_session(conv_id: str, cwd: str, surface_id: str, emit_prompt_su
 
 
 # ---------------------------------------------------------------------------
-# Tab title helpers
+# Tab title & swarm badge helpers
 # ---------------------------------------------------------------------------
+
+SWARM_PREFIX_RE = re.compile(r"^⚡\d+\s*·\s*")
+
+
+def format_tab_title(base_title: str, swarm_count: int) -> str:
+    clean = SWARM_PREFIX_RE.sub("", (base_title or "").strip()).strip()
+    if swarm_count > 0:
+        return f"⚡{swarm_count} · {clean or 'Antigravity'}"
+    return clean
+
+
+def sync_swarm_title(
+    workspace_id: str,
+    surface_id: str,
+    conv_id: str,
+    swarm_count: int,
+) -> bool:
+    key = conv_id or "__default__"
+    state = read_json_file(title_state_path(surface_id))
+    base_title = str(state.get(key) or "").strip()
+
+    if swarm_count > 0:
+        formatted = format_tab_title(base_title, swarm_count)
+        args = ["rename-tab", "--surface", surface_id]
+        if workspace_id:
+            args.extend(["--workspace", workspace_id])
+        args.extend(["--title", formatted])
+        return run_cmux(args)
+
+    if base_title:
+        args = ["rename-tab", "--surface", surface_id]
+        if workspace_id:
+            args.extend(["--workspace", workspace_id])
+        args.extend(["--title", format_tab_title(base_title, 0)])
+        return run_cmux(args)
+
+    args = ["tab-action", "--action", "clear_name", "--surface", surface_id]
+    if workspace_id:
+        args.extend(["--workspace", workspace_id])
+    return run_cmux(args)
+
 
 def update_tab_title(
     workspace_id: str,
@@ -527,14 +569,20 @@ def update_tab_title(
     conv_id: str,
     prompt: str,
     inv_num: object,
+    swarm_count: int = 0,
+    force_swarm_sync: bool = False,
 ) -> bool:
     if not prompt:
+        if force_swarm_sync:
+            return sync_swarm_title(workspace_id, surface_id, conv_id, swarm_count)
         return False
     key = conv_id or "__default__"
     state = read_json_file(title_state_path(surface_id))
     prev_title = str(state.get(key) or "")
 
     if prev_title and isinstance(inv_num, int) and inv_num > 0:
+        if force_swarm_sync:
+            return sync_swarm_title(workspace_id, surface_id, conv_id, swarm_count)
         return False
 
     should_set = (not prev_title) or (is_trivial_title(prev_title) and not is_trivial_title(prompt))
@@ -542,12 +590,14 @@ def update_tab_title(
         if key in state:
             state[key] = state.pop(key)
             _save_title_state(surface_id, state)
+        if force_swarm_sync:
+            return sync_swarm_title(workspace_id, surface_id, conv_id, swarm_count)
         return False
 
     args = ["rename-tab", "--surface", surface_id]
     if workspace_id:
         args.extend(["--workspace", workspace_id])
-    args.extend(["--title", prompt])
+    args.extend(["--title", format_tab_title(prompt, swarm_count)])
     if run_cmux(args):
         state.pop(key, None)
         state[key] = prompt
@@ -642,6 +692,15 @@ def execute_action(action: Action, workspace_id: str, surface_id: str) -> bool:
             str(data.get("convId") or ""),
             str(data.get("prompt") or ""),
             data.get("invNum"),
+            swarm_count=int(data.get("swarmCount") or 0),
+            force_swarm_sync=bool(data.get("forceSwarmSync")),
+        )
+    if kind == "sync_swarm_title":
+        return sync_swarm_title(
+            workspace_id,
+            surface_id,
+            str(data.get("convId") or ""),
+            int(data.get("count") or 0),
         )
     if kind == "clear_tab_title":
         return clear_tab_title(workspace_id, surface_id, str(data.get("convId") or ""))
@@ -720,6 +779,8 @@ def dispatch_event(mode: str, payload: dict) -> None:
             "after": res.state.phase,
             "unread": res.state.unread,
             "asks": len(res.state.pending_asks),
+            "workers": len(res.state.active_workers),
+            "swarm": displayed_swarm_count(res.state.active_workers, res.state.swarm_active),
             "confirm": has_confirm,
             "actions": executed,
             "note": res.note,

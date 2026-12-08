@@ -30,6 +30,7 @@ from bridge_fsm import (  # noqa: E402
     STOP_CONTINUE_REASONS,
     ExternalContext,
     SurfaceState,
+    displayed_swarm_count,
     is_subagent_payload,
     remove_pending_asks_for_conv,
     step,
@@ -43,7 +44,8 @@ def canonical_key(s: SurfaceState) -> tuple:
         (k, v.get("convId", ""), v.get("rootConvId", ""))
         for k, v in s.pending_asks.items()
     ))
-    return (s.phase, s.conv_id, asks_sig, s.unread)
+    workers_sig = tuple(sorted(s.active_workers.keys()))
+    return (s.phase, s.conv_id, asks_sig, s.unread, workers_sig, s.swarm_active)
 
 
 def all_abstract_events() -> list[tuple[str, dict]]:
@@ -62,20 +64,26 @@ def all_abstract_events() -> list[tuple[str, dict]]:
         ("post-ask", {"conversationId": "rootA", "rootConversationId": "rootA", "toolCall": {"id": "ask-root"}}),
         ("post-ask", {"conversationId": "rootA", "rootConversationId": "rootA", "toolCall": {"id": "ask-root"}, "error": "cancelled"}),
         ("post-ask", {"conversationId": "child1", "parentConversationId": "rootA", "rootConversationId": "rootA", "toolCall": {"id": "ask-child"}}),
-        # Stops (intermediate yield vs genuine idle vs terminal error)
+        # Stops (intermediate yield vs SwarmWait vs genuine idle vs terminal error)
         ("stop", {"conversationId": "rootA", "cwd": "/repo", "fullyIdle": False, "terminationReason": "NO_TOOL_CALL"}),
         ("stop", {"conversationId": "rootA", "cwd": "/repo", "fullyIdle": False, "terminationReason": "EARLY_CONTINUE"}),
+        ("stop", {"conversationId": "rootA", "cwd": "/repo", "fullyIdle": False, "terminationReason": "TERMINAL_CUSTOM_HOOK"}),
+        ("stop", {"conversationId": "rootA", "cwd": "/repo", "fullyIdle": False, "terminationReason": "TERMINAL_CUSTOM_HOOK", "error": "hook failed"}),
         ("stop", {"conversationId": "rootA", "cwd": "/repo", "fullyIdle": False, "terminationReason": "USER_CANCELED"}),
         ("stop", {"conversationId": "rootA", "cwd": "/repo", "fullyIdle": True, "terminationReason": "NO_TOOL_CALL"}),
+        ("stop", {"conversationId": "rootA", "cwd": "/repo", "fullyIdle": True, "terminationReason": "TERMINAL_CUSTOM_HOOK"}),
         ("stop", {"conversationId": "rootA", "cwd": "/repo", "terminationReason": "NO_TOOL_CALL"}),
         # SessionEnd (active and stale)
         ("session-end", {"conversationId": "rootA", "cwd": "/repo"}),
         ("session-end", {"conversationId": "rootB", "cwd": "/repo"}),
-        # Subagent non-ask events (must be 100% isolated)
+        # Subagent non-ask events (root phase/unread isolated; worker count tracked only while working/blocked)
         ("session-start", {"conversationId": "child1", "parentConversationId": "rootA", "rootConversationId": "rootA"}),
         ("pre-invocation", {"conversationId": "child1", "parentConversationId": "rootA", "rootConversationId": "rootA", "lastUserInput": "subagent prompt"}),
+        ("pre-invocation", {"conversationId": "child2", "parentConversationId": "rootA", "rootConversationId": "rootA", "lastUserInput": "swarm worker 2"}),
         ("notification", {"conversationId": "child1", "parentConversationId": "rootA", "rootConversationId": "rootA"}),
-        ("stop", {"conversationId": "child1", "parentConversationId": "rootA", "rootConversationId": "rootA", "fullyIdle": True, "terminationReason": "NO_TOOL_CALL"}),
+        ("stop", {"conversationId": "child1", "parentConversationId": "rootA", "rootConversationId": "rootA", "fullyIdle": False, "terminationReason": "NO_TOOL_CALL"}),
+        ("stop", {"conversationId": "child1", "parentConversationId": "rootA", "rootConversationId": "rootA", "fullyIdle": True, "terminationReason": "TERMINAL_CUSTOM_HOOK"}),
+        ("stop", {"conversationId": "child2", "parentConversationId": "rootA", "rootConversationId": "rootA", "fullyIdle": True, "terminationReason": "TERMINAL_CUSTOM_HOOK"}),
         ("session-end", {"conversationId": "child1", "parentConversationId": "rootA", "rootConversationId": "rootA"}),
     ]
 
@@ -101,12 +109,13 @@ def assert_transition_invariants(
     sub = is_subagent_payload(payload)
     conv_id = str(payload.get("conversationId") or "").strip()
 
-    # I1: Intermediate yield Stop (fullyIdle=False + continuation reason) NEVER
-    # emits cmux_stop and NEVER raises unread from False -> True.
+    # I1: Intermediate yield Stop (fullyIdle=False + continuation reason + no error)
+    # NEVER emits cmux_stop and NEVER raises unread from False -> True.
     if (
         mode == "stop"
         and not sub
         and payload.get("fullyIdle") is False
+        and not payload.get("error")
         and str(payload.get("terminationReason") or "") in STOP_CONTINUE_REASONS
     ):
         assert "cmux_stop" not in kinds, f"I1 violated: emitted cmux_stop on fullyIdle=False: {prev} -> {res}"
@@ -114,10 +123,19 @@ def assert_transition_invariants(
             assert nxt.unread is False, f"I1 violated: raised unread on fullyIdle=False: {prev} -> {res}"
 
     # I2: Subagent isolation for all non-ask hooks.
+    # Never mutates root phase/conv_id/pending_asks/unread and never emits cmux
+    # lifecycle actions; outside working/blocked, strictly pure no-op.
     if sub and mode not in ("pre-ask", "post-ask"):
-        assert nxt == prev, f"I2 violated: subagent mutated state on {mode}: {prev} -> {nxt}"
-        assert kinds == [], f"I2 violated: subagent emitted actions on {mode}: {kinds}"
-        assert res.persist is False, f"I2 violated: subagent requested persist on {mode}"
+        assert nxt.phase == prev.phase, f"I2 violated: subagent mutated phase on {mode}: {prev} -> {nxt}"
+        assert nxt.conv_id == prev.conv_id, f"I2 violated: subagent mutated conv_id on {mode}: {prev} -> {nxt}"
+        assert nxt.pending_asks == prev.pending_asks, f"I2 violated: subagent mutated asks on {mode}: {prev} -> {nxt}"
+        assert nxt.unread == prev.unread, f"I2 violated: subagent mutated unread on {mode}: {prev} -> {nxt}"
+        for k in kinds:
+            assert k == "sync_swarm_title", f"I2 violated: subagent emitted non-badge action {k} on {mode}"
+        if prev.phase not in ("working", "blocked"):
+            assert nxt == prev, f"I2 violated: subagent mutated non-active state on {mode}: {prev} -> {nxt}"
+            assert kinds == [], f"I2 violated: subagent emitted actions on non-active state: {kinds}"
+            assert res.persist is False, f"I2 violated: subagent requested persist on non-active state"
 
     # I3: Ruby protection whenever child/remaining asks OR statusline confirm active.
     if not sub and mode in ("pre-invocation", "stop"):
@@ -340,6 +358,118 @@ class TestBridgeCLIEndToEnd(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(json.loads(proc.stdout), {"decision": "allow"})
         self.assertEqual(calls, [])
+
+    def test_swarm_wait_and_worker_count_lifecycle(self) -> None:
+        # 1. Root starts working with clean base title
+        proc, calls = self.run_bridge("pre-invocation", {
+            "conversationId": "coord-1",
+            "cwd": "/repo",
+            "invocationNum": 0,
+            "lastUserInput": "on the deck complete page",
+        })
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("--title", calls[1]["args"])
+        self.assertIn("on the deck complete page", calls[1]["args"])
+
+        # 2. First subagent alone does not trigger swarm title yet
+        _, calls = self.run_bridge("pre-invocation", {
+            "conversationId": "w1",
+            "parentConversationId": "coord-1",
+            "rootConversationId": "coord-1",
+            "cwd": "/repo",
+            "lastUserInput": "worker 1 brief",
+        })
+        self.assertEqual(calls, [])
+
+        # 3. Second & third workers trigger swarm×2 -> swarm×3 tab title prefix
+        _, calls = self.run_bridge("pre-invocation", {
+            "conversationId": "w2",
+            "parentConversationId": "coord-1",
+            "rootConversationId": "coord-1",
+            "cwd": "/repo",
+        })
+        self.assertEqual(len(calls), 1)
+        self.assertIn("rename-tab", calls[0]["args"])
+        self.assertIn("⚡2 · on the deck complete page", calls[0]["args"])
+
+        _, calls = self.run_bridge("pre-invocation", {
+            "conversationId": "w3",
+            "parentConversationId": "coord-1",
+            "rootConversationId": "coord-1",
+            "cwd": "/repo",
+        })
+        self.assertEqual(len(calls), 1)
+        self.assertIn("⚡3 · on the deck complete page", calls[0]["args"])
+
+        # 4. Repeated worker turns & mid-turn yields emit ZERO cmux calls
+        _, calls = self.run_bridge("pre-invocation", {
+            "conversationId": "w2",
+            "parentConversationId": "coord-1",
+            "rootConversationId": "coord-1",
+            "cwd": "/repo",
+        })
+        self.assertEqual(calls, [])
+        _, calls = self.run_bridge("stop", {
+            "conversationId": "w2",
+            "parentConversationId": "coord-1",
+            "rootConversationId": "coord-1",
+            "fullyIdle": False,
+            "terminationReason": "NO_TOOL_CALL",
+        })
+        self.assertEqual(calls, [])
+
+        # 5. Coordinator calls SwarmWait -> Stop(fullyIdle=False, TERMINAL_CUSTOM_HOOK)
+        # MUST be suppressed completely (zero cmux_stop, zero blue badge!)
+        _, calls = self.run_bridge("stop", {
+            "conversationId": "coord-1",
+            "cwd": "/repo",
+            "fullyIdle": False,
+            "terminationReason": "TERMINAL_CUSTOM_HOOK",
+        })
+        self.assertEqual(calls, [])
+
+        # 6. Workers wind down 3 -> 2 -> 1 -> 0 cleanly restoring base title
+        _, calls = self.run_bridge("stop", {
+            "conversationId": "w3",
+            "parentConversationId": "coord-1",
+            "rootConversationId": "coord-1",
+            "fullyIdle": True,
+            "terminationReason": "TERMINAL_CUSTOM_HOOK",
+        })
+        self.assertEqual(len(calls), 1)
+        self.assertIn("⚡2 · on the deck complete page", calls[0]["args"])
+
+        _, calls = self.run_bridge("stop", {
+            "conversationId": "w2",
+            "parentConversationId": "coord-1",
+            "rootConversationId": "coord-1",
+            "fullyIdle": True,
+            "terminationReason": "TERMINAL_CUSTOM_HOOK",
+        })
+        self.assertEqual(len(calls), 1)
+        self.assertIn("⚡1 · on the deck complete page", calls[0]["args"])
+
+        _, calls = self.run_bridge("stop", {
+            "conversationId": "w1",
+            "parentConversationId": "coord-1",
+            "rootConversationId": "coord-1",
+            "fullyIdle": True,
+            "terminationReason": "TERMINAL_CUSTOM_HOOK",
+        })
+        self.assertEqual(len(calls), 1)
+        self.assertIn("on the deck complete page", calls[0]["args"])
+        self.assertNotIn("⚡", calls[0]["args"][-1])
+
+        # 7. Coordinator genuine idle Stop forwards cmux stop once
+        _, calls = self.run_bridge("stop", {
+            "conversationId": "coord-1",
+            "cwd": "/repo",
+            "fullyIdle": True,
+            "terminationReason": "NO_TOOL_CALL",
+        })
+        self.assertEqual(len(calls), 1)
+        self.assertIn("stop", calls[0]["args"])
 
 
 if __name__ == "__main__":
