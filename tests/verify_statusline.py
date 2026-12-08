@@ -901,6 +901,163 @@ def test_bg_task_duplicate_stop_race_caught_by_bg_recheck() -> None:
         assert calls[1]["args"][-2:] == ["antigravity", "prompt-submit"], calls[1]
 
 
+def test_dropped_stop_self_heal_and_guards() -> None:
+    # Case 1: stopDeliveryFailed=True in stop-<surface>.json heals once and clears flag.
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        my_pid = str(os.getpid())
+        env, log_path, cache_dir = make_env(tmp, owner_pid=my_pid)
+        write_stop_state(cache_dir, "surface:test-sl-1", {
+            "phase": "idle",
+            "event": "Stop",
+            "convId": "conv-1",
+            "ts": time.time(),
+            "stopDeliveryFailed": True,
+        })
+        run_statusline(base_payload(agent_state="idle", pending=None, task_count=0), env)
+        calls = read_calls(log_path)
+        assert len(calls) == 1, calls
+        assert calls[0]["args"][-2:] == ["antigravity", "stop"], calls[0]
+        assert calls[0]["pid_env"] == my_pid, calls[0]
+        assert calls[0]["stdin"]["session_id"] == "conv-1", calls[0]
+
+        stop_doc = json.load(open(os.path.join(cache_dir, "stop-surface_test-sl-1.json"), "r", encoding="utf-8"))
+        assert not stop_doc.get("stopDeliveryFailed"), stop_doc
+
+        # Subsequent idle redraws emit ZERO extra calls.
+        for _ in range(3):
+            run_statusline(base_payload(agent_state="idle", pending=None, task_count=0), env)
+        assert len(read_calls(log_path)) == 1
+
+    # Case 2: No stopDeliveryFailed, but cmux hook-sessions.json stuck on working past grace.
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        my_pid = str(os.getpid())
+        env, log_path, cache_dir = make_env(tmp, owner_pid=my_pid)
+        stop_ts = time.time() - 10.0
+        write_stop_state(cache_dir, "surface:test-sl-1", {
+            "phase": "idle",
+            "event": "Stop",
+            "convId": "conv-1",
+            "ts": stop_ts,
+        })
+        write_hook_sessions(env, {
+            "conv-1": {
+                "sessionId": "conv-1",
+                "hookEventName": "PreInvocation",
+                "agentLifecycle": "running",
+                "runtimeStatus": "working",
+            },
+        })
+        run_statusline(base_payload(agent_state="idle", pending=None, task_count=0), env)
+        calls = read_calls(log_path)
+        assert len(calls) == 1, calls
+        assert calls[0]["args"][-2:] == ["antigravity", "stop"], calls[0]
+
+        # Deduped by lastIdleHealStopTs even if hook-sessions.json hasn't flushed yet.
+        for _ in range(3):
+            run_statusline(base_payload(agent_state="idle", pending=None, task_count=0), env)
+        assert len(read_calls(log_path)) == 1
+
+    # Case 3: Safety guards — NEVER fires during active SwarmWait (`phase == "working"`),
+    # Ruby Notification, or open pendingAsks.
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        my_pid = str(os.getpid())
+        env, log_path, cache_dir = make_env(tmp, owner_pid=my_pid)
+        write_hook_sessions(env, {
+            "conv-1": {
+                "sessionId": "conv-1",
+                "hookEventName": "PreInvocation",
+                "agentLifecycle": "running",
+                "runtimeStatus": "working",
+            },
+        })
+        # 3a. Active swarm coordinator (`phase == "working"`, `agent_state == "idle"`)
+        write_stop_state(cache_dir, "surface:test-sl-1", {
+            "phase": "working",
+            "event": "Stop",
+            "convId": "conv-1",
+            "ts": time.time() - 30.0,
+        })
+        run_statusline(base_payload(agent_state="idle", pending=None, task_count=0), env)
+        assert read_calls(log_path) == []
+
+        # 3b. Open pendingAsk even if phase somehow stale
+        write_stop_state(cache_dir, "surface:test-sl-1", {
+            "phase": "idle",
+            "event": "Stop",
+            "convId": "conv-1",
+            "pendingAsks": {"tc-1": {"ts": time.time()}},
+            "ts": time.time() - 30.0,
+            "stopDeliveryFailed": True,
+        })
+        run_statusline(base_payload(agent_state="idle", pending=None, task_count=0), env)
+        assert read_calls(log_path) == []
+
+        # 3c. cmux holds a Notification (Ruby needs_input)
+        write_stop_state(cache_dir, "surface:test-sl-1", {
+            "phase": "idle",
+            "event": "Stop",
+            "convId": "conv-1",
+            "ts": time.time() - 30.0,
+        })
+        write_hook_sessions(env, {
+            "conv-1": {
+                "sessionId": "conv-1",
+                "hookEventName": "Notification",
+                "runtimeStatus": "needs_input",
+            },
+        })
+        run_statusline(base_payload(agent_state="idle", pending=None, task_count=0), env)
+        assert read_calls(log_path) == []
+
+        # 3d. SessionStart is NOT treated as stuck working
+        write_hook_sessions(env, {
+            "conv-1": {
+                "sessionId": "conv-1",
+                "hookEventName": "SessionStart",
+                "agentLifecycle": "running",
+                "runtimeStatus": "running",
+            },
+        })
+        run_statusline(base_payload(agent_state="idle", pending=None, task_count=0), env)
+        assert read_calls(log_path) == []
+
+    # Case 4: Real conv-1 is already Stop, but surface-keyed phantom is stuck on UserPromptSubmit ->
+    # statusline emits ONE session-less cleanup stop and dedupes subsequent redraws.
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        my_pid = str(os.getpid())
+        env, log_path, cache_dir = make_env(tmp, owner_pid=my_pid)
+        write_stop_state(cache_dir, "surface:test-sl-1", {
+            "phase": "idle",
+            "event": "Stop",
+            "convId": "conv-1",
+            "ts": time.time() - 10.0,
+        })
+        write_hook_sessions(env, {
+            "conv-1": {
+                "sessionId": "conv-1",
+                "hookEventName": "Stop",
+                "agentLifecycle": "running",
+                "runtimeStatus": "running",
+            },
+            "surface:test-sl-1": {
+                "sessionId": "surface:test-sl-1",
+                "surfaceId": "surface:test-sl-1",
+                "hookEventName": "UserPromptSubmit",
+                "agentLifecycle": "running",
+                "runtimeStatus": "running",
+            },
+        })
+        run_statusline(base_payload(agent_state="idle", pending=None, task_count=0), env)
+        calls = read_calls(log_path)
+        assert len(calls) == 1, calls
+        assert calls[0]["args"][-2:] == ["antigravity", "stop"], calls[0]
+        assert "session_id" not in calls[0]["stdin"] and "conversationId" not in calls[0]["stdin"], calls[0]
+
+        for _ in range(3):
+            run_statusline(base_payload(agent_state="idle", pending=None, task_count=0), env)
+        assert len(read_calls(log_path)) == 1
+
+
 def main() -> None:
     tests = [
         test_steady_state_no_io,
@@ -929,6 +1086,7 @@ def main() -> None:
         test_bg_task_normal_wakeup_and_bridge_stop_skip_duplicate_calls,
         test_bg_task_respects_ruby_priority_and_conv_switch,
         test_bg_task_duplicate_stop_race_caught_by_bg_recheck,
+        test_dropped_stop_self_heal_and_guards,
     ]
     for t in tests:
         t()

@@ -299,37 +299,72 @@ def resolve_socket() -> str:
     return ""
 
 
+_LAST_CMUX_ERR = ""
+
+
+def _retry_delay_secs() -> float:
+    raw = os.environ.get("AGY_CMUX_RETRY_DELAY_SECS", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if 0.0 <= val <= 2.0:
+                return val
+        except ValueError:
+            pass
+    return 0.15
+
+
 def run_cmux(
     args: list[str],
     stdin_obj: dict | None = None,
     extra_env: dict[str, str] | None = None,
+    retries: int = 0,
 ) -> bool:
+    global _LAST_CMUX_ERR
+    _LAST_CMUX_ERR = ""
     cmux_bin = resolve_cmux_bin()
     sock = resolve_socket()
-    if not cmux_bin or not sock:
+    if not cmux_bin:
+        _LAST_CMUX_ERR = "no-bin"
+        return False
+    if not sock:
+        _LAST_CMUX_ERR = "no-sock"
         return False
     env = os.environ.copy()
     # CMUX_ANTIGRAVITY_HOOKS_DISABLED=1 silences cmux's duplicate raw hooks;
     # strip it here so gated events forwarded by this single-writer bridge pass.
     env.pop("CMUX_ANTIGRAVITY_HOOKS_DISABLED", None)
-    env["CMUXTERM_CLI_RESPONSE_TIMEOUT_SEC"] = "0.5"
+    env["CMUXTERM_CLI_RESPONSE_TIMEOUT_SEC"] = "1.5"
     if extra_env:
         env.update(extra_env)
     stdin_text = json.dumps(stdin_obj) if stdin_obj is not None else None
-    try:
-        proc = subprocess.run(
-            [cmux_bin, "--socket", sock, *args],
-            input=stdin_text,
-            text=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=1.2,
-            env=env,
-            check=False,
-        )
-        return proc.returncode == 0
-    except Exception:
-        return False
+    attempts = 1 + max(0, int(retries))
+    delay = _retry_delay_secs()
+    for attempt in range(attempts):
+        try:
+            proc = subprocess.run(
+                [cmux_bin, "--socket", sock, *args],
+                input=stdin_text,
+                text=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                timeout=2.5,
+                env=env,
+                check=False,
+            )
+            if proc.returncode == 0:
+                _LAST_CMUX_ERR = ""
+                return True
+            err_msg = (proc.stderr or "").strip().splitlines()
+            snippet = err_msg[0][:60] if err_msg else ""
+            _LAST_CMUX_ERR = f"rc={proc.returncode}:{snippet}" if snippet else f"rc={proc.returncode}"
+        except subprocess.TimeoutExpired:
+            _LAST_CMUX_ERR = "timeout"
+        except Exception as exc:
+            _LAST_CMUX_ERR = type(exc).__name__
+        if attempt + 1 < attempts and delay > 0:
+            time.sleep(delay * (attempt + 1))
+    return False
 
 
 def mark_surface_read(workspace_id: str, surface_id: str) -> bool:
@@ -629,20 +664,137 @@ def _save_title_state(surface_id: str, state: dict) -> None:
 # Action executor & single-writer dispatch
 # ---------------------------------------------------------------------------
 
+def _hook_session_is_working(rec: dict) -> bool:
+    hook_ev = str(rec.get("hookEventName") or "").strip().lower()
+    if hook_ev in ("stop", "sessionend", "notification", "sessionstart"):
+        return False
+    lifecycle = str(rec.get("agentLifecycle") or "").strip().lower()
+    runtime = str(rec.get("runtimeStatus") or "").strip().lower()
+    if lifecycle in ("idle", "ended", "needs_input") or runtime in ("idle", "ended", "needs_input"):
+        return False
+    return (
+        runtime == "working"
+        or lifecycle in ("running", "working")
+        or hook_ev in ("preinvocation", "prompt-submit", "userpromptsubmit")
+    )
+
+
+def has_stuck_fallback_session(surface_id: str) -> bool:
+    """Return True if cmux has a surface-keyed phantom fallback session stuck working."""
+    if not surface_id:
+        return False
+    sessions_doc = read_json_file(hook_sessions_path())
+    sessions = sessions_doc.get("sessions")
+    if not isinstance(sessions, dict):
+        return False
+    rec = sessions.get(surface_id)
+    if not isinstance(rec, dict):
+        target = surface_id.strip().lower()
+        for k, v in sessions.items():
+            if isinstance(k, str) and k.strip().lower() == target and isinstance(v, dict):
+                rec = v
+                break
+    if not isinstance(rec, dict):
+        return False
+    return _hook_session_is_working(rec)
+
+
+_FORWARD_METADATA_KEYS = (
+    "transcriptPath",
+    "transcript_path",
+    "modelName",
+    "rootConversationId",
+    "terminationReason",
+    "fullyIdle",
+    "notification_type",
+    "notificationType",
+    "message",
+    "title",
+    "subtitle",
+)
+
+
+def build_cmux_hook_payload(
+    raw_payload: object,
+    default_event_name: str,
+    fallback_conv_id: str = "",
+    fallback_cwd: str = "",
+) -> dict:
+    """Build a compact, normalized hook payload for `cmux hooks enqueue`.
+
+    Strips large fields (e.g. multi-KB `lastUserInput` or tool payloads) that can
+    slow down or choke socket delivery, while guaranteeing `session_id` and
+    `conversationId` are populated so cmux never invents a `fallback-*` session.
+    """
+    src = raw_payload if isinstance(raw_payload, dict) else {}
+    conv_id = effective_conv_id(src, prefer_root=False) or fallback_conv_id.strip()
+    cwd = str(src.get("cwd") or fallback_cwd or "").strip()
+    event_name = str(
+        src.get("hookEventName") or src.get("hook_event_name") or default_event_name
+    ).strip() or default_event_name
+
+    out: dict = {
+        "cwd": cwd,
+        "hookEventName": event_name,
+        "hook_event_name": event_name,
+    }
+    if conv_id:
+        out["conversationId"] = conv_id
+        out["conversation_id"] = conv_id
+        out["session_id"] = conv_id
+
+    for key in _FORWARD_METADATA_KEYS:
+        val = src.get(key)
+        if isinstance(val, (bool, int, float)):
+            out[key] = val
+        elif isinstance(val, str) and val.strip():
+            # Cap any single metadata string (e.g. notification message) to 512 chars.
+            out[key] = val[:512]
+    return out
+
+
+def clear_stuck_fallback_session(surface_id: str, cwd: str, pid_env: dict[str, str] | None) -> bool:
+    """Emit a session-less Stop to clear a stuck cmux surface-keyed fallback ghost."""
+    if not has_stuck_fallback_session(surface_id):
+        return False
+    return run_cmux(
+        ["hooks", "enqueue", "antigravity", "stop"],
+        stdin_obj={
+            "cwd": cwd,
+            "hookEventName": "Stop",
+            "hook_event_name": "Stop",
+        },
+        extra_env=pid_env,
+        retries=1,
+    )
+
+
 def execute_action(action: Action, workspace_id: str, surface_id: str) -> bool:
     kind = action.kind
     data = action.data
 
     if kind == "cmux_session_start":
+        compact = build_cmux_hook_payload(
+            data.get("payload"),
+            "SessionStart",
+            fallback_conv_id=str(data.get("convId") or ""),
+            fallback_cwd=str(data.get("cwd") or ""),
+        )
         return run_cmux(
             ["hooks", "enqueue", "antigravity", "session-start"],
-            stdin_obj=data.get("payload"),
+            stdin_obj=compact,
             extra_env=owner_pid_env(),
         )
     if kind == "cmux_prompt_submit":
+        compact = build_cmux_hook_payload(
+            data.get("payload"),
+            "PreInvocation",
+            fallback_conv_id=str(data.get("convId") or ""),
+            fallback_cwd=str(data.get("cwd") or ""),
+        )
         ok = run_cmux(
             ["hooks", "enqueue", "antigravity", "prompt-submit"],
-            stdin_obj=data.get("payload"),
+            stdin_obj=compact,
             extra_env=owner_pid_env(),
         )
         if ok and data.get("recordClobber"):
@@ -653,23 +805,50 @@ def execute_action(action: Action, workspace_id: str, surface_id: str) -> bool:
             )
         return ok
     if kind == "cmux_notification":
+        compact = build_cmux_hook_payload(
+            data.get("payload"),
+            "Notification",
+            fallback_conv_id=str(data.get("convId") or ""),
+            fallback_cwd=str(data.get("cwd") or ""),
+        )
         return run_cmux(
             ["hooks", "enqueue", "antigravity", "notification"],
-            stdin_obj=data.get("payload"),
+            stdin_obj=compact,
             extra_env=owner_pid_env(),
+            retries=2,
         )
     if kind == "cmux_stop":
-        return run_cmux(
+        pid_env = owner_pid_env()
+        compact = build_cmux_hook_payload(
+            data.get("payload"),
+            "Stop",
+            fallback_conv_id=str(data.get("convId") or ""),
+            fallback_cwd=str(data.get("cwd") or ""),
+        )
+        ok = run_cmux(
             ["hooks", "enqueue", "antigravity", "stop"],
-            stdin_obj=data.get("payload"),
-            extra_env=owner_pid_env(),
+            stdin_obj=compact,
+            extra_env=pid_env,
+            retries=2,
         )
+        clear_stuck_fallback_session(surface_id, str(compact.get("cwd") or ""), pid_env)
+        return ok
     if kind == "cmux_session_end":
-        return run_cmux(
-            ["hooks", "enqueue", "antigravity", "session-end"],
-            stdin_obj=data.get("payload"),
-            extra_env=owner_pid_env(),
+        pid_env = owner_pid_env()
+        compact = build_cmux_hook_payload(
+            data.get("payload"),
+            "SessionEnd",
+            fallback_conv_id=str(data.get("convId") or ""),
+            fallback_cwd=str(data.get("cwd") or ""),
         )
+        ok = run_cmux(
+            ["hooks", "enqueue", "antigravity", "session-end"],
+            stdin_obj=compact,
+            extra_env=pid_env,
+            retries=2,
+        )
+        clear_stuck_fallback_session(surface_id, str(compact.get("cwd") or ""), pid_env)
+        return ok
     if kind == "mark_surface_read":
         return mark_surface_read(workspace_id, surface_id)
     if kind == "promote_statusline_confirm":
@@ -745,13 +924,25 @@ def dispatch_event(mode: str, payload: dict) -> None:
         )
         res = step(prev_state, mode, payload, ext)
 
-        if res.persist:
-            write_json_atomic(stop_state_path(surface_id), res.state.to_dict(res.state_extra))
+        persisted_doc = res.state.to_dict(res.state_extra) if res.persist else None
+        if persisted_doc is not None:
+            write_json_atomic(stop_state_path(surface_id), persisted_doc)
 
         executed: list[str] = []
+        stop_delivery_failed = False
         for act in res.actions:
             ok = execute_action(act, workspace_id, surface_id)
-            executed.append(f"{act.kind}:{'ok' if ok else 'err'}")
+            if ok:
+                executed.append(f"{act.kind}:ok")
+            else:
+                reason = _LAST_CMUX_ERR if act.kind.startswith("cmux_") or act.kind in ("mark_surface_read", "sync_swarm_title", "clear_tab_title") else ""
+                executed.append(f"{act.kind}:err({reason})" if reason else f"{act.kind}:err")
+                if act.kind == "cmux_stop":
+                    stop_delivery_failed = True
+
+        if stop_delivery_failed and persisted_doc is not None:
+            persisted_doc["stopDeliveryFailed"] = True
+            write_json_atomic(stop_state_path(surface_id), persisted_doc)
 
         trace_in: dict = {}
         if mode == "stop":

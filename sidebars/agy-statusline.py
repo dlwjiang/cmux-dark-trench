@@ -749,6 +749,18 @@ def _bg_check_interval_secs() -> float:
     return 3.0
 
 
+def _idle_heal_grace_secs() -> float:
+    raw = os.environ.get("AGY_STATUSLINE_IDLE_HEAL_GRACE_SECS", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if 0.0 <= val <= 300.0:
+                return val
+        except ValueError:
+            pass
+    return 2.0
+
+
 def _cmux_hook_sessions_path() -> str:
     override = os.environ.get("AGY_CMUX_HOOK_SESSIONS_PATH", "").strip()
     if override:
@@ -776,6 +788,37 @@ def _cmux_session_is_stopped(conv_id: str) -> bool:
     lifecycle = str(rec.get("agentLifecycle") or "").strip().lower()
     runtime = str(rec.get("runtimeStatus") or "").strip().lower()
     return lifecycle == "idle" or runtime == "idle"
+
+
+def _cmux_session_is_working(conv_id: str) -> bool:
+    """Return True if cmux's Antigravity hook session store still marks conv_id working."""
+    if not conv_id:
+        return False
+    data = _read_json_file(_cmux_hook_sessions_path())
+    sessions = data.get("sessions") if isinstance(data, dict) else None
+    if not isinstance(sessions, dict):
+        return False
+    rec = sessions.get(conv_id)
+    if not isinstance(rec, dict):
+        target = conv_id.strip().lower()
+        for k, v in sessions.items():
+            if isinstance(k, str) and k.strip().lower() == target and isinstance(v, dict):
+                rec = v
+                break
+    if not isinstance(rec, dict):
+        return False
+    hook_ev = str(rec.get("hookEventName") or "").strip().lower()
+    if hook_ev in ("stop", "sessionend", "notification", "sessionstart"):
+        return False
+    lifecycle = str(rec.get("agentLifecycle") or "").strip().lower()
+    runtime = str(rec.get("runtimeStatus") or "").strip().lower()
+    if lifecycle in ("idle", "ended", "needs_input") or runtime in ("idle", "ended", "needs_input"):
+        return False
+    return (
+        runtime == "working"
+        or lifecycle in ("running", "working")
+        or hook_ev in ("preinvocation", "prompt-submit", "userpromptsubmit")
+    )
 
 
 def _cmux_cache_dir() -> str:
@@ -1010,7 +1053,7 @@ def _run_cmux(
         return False
     env = os.environ.copy()
     env.pop("CMUX_ANTIGRAVITY_HOOKS_DISABLED", None)
-    env["CMUXTERM_CLI_RESPONSE_TIMEOUT_SEC"] = "1.0"
+    env["CMUXTERM_CLI_RESPONSE_TIMEOUT_SEC"] = "1.5"
     if extra_env:
         env.update(extra_env)
     stdin_text = json.dumps(stdin_obj) if stdin_obj is not None else None
@@ -1021,7 +1064,7 @@ def _run_cmux(
             text=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=2.0,
+            timeout=2.5,
             env=env,
             check=False,
         )
@@ -1048,6 +1091,47 @@ def _has_active_pending_asks(surface_id: str, now: float) -> bool:
         if ts_f <= 0 or (now - ts_f) <= PENDING_ASK_TTL_SECS:
             return True
     return False
+
+
+def _dropped_stop_heal_needed(
+    surface_id: str,
+    conv_id: str,
+    agent_state: str,
+    task_count: int,
+    is_pending: bool,
+    state: dict,
+    now: float,
+) -> tuple[bool, float]:
+    """Return (needed, stop_ts) if bridge recorded `idle` but cmux missed the `stop`."""
+    if is_pending or task_count > 0 or not conv_id:
+        return False, 0.0
+    if not agent_state or agent_state in ACTIVE_AGENT_STATES or agent_state in BLOCKED_AGENT_STATES:
+        return False, 0.0
+    stop_path = _stop_state_path(surface_id)
+    if not stop_path or not os.path.exists(stop_path):
+        return False, 0.0
+    stop_state = _read_json_file(stop_path)
+    if str(stop_state.get("phase") or "").strip().lower() != "idle":
+        return False, 0.0
+    rec_conv = str(stop_state.get("convId") or "").strip()
+    if rec_conv != conv_id:
+        return False, 0.0
+    if _has_active_pending_asks(surface_id, now):
+        return False, 0.0
+
+    stop_ts = _as_float(stop_state.get("ts"))
+    delivery_failed = bool(stop_state.get("stopDeliveryFailed"))
+    if delivery_failed:
+        return True, stop_ts
+
+    if stop_ts > 0 and _as_float(state.get("lastIdleHealStopTs")) == stop_ts:
+        return False, 0.0
+    if stop_ts > 0 and (now - stop_ts) >= _idle_heal_grace_secs():
+        if _cmux_session_is_working(conv_id):
+            return True, stop_ts
+        if surface_id and surface_id.strip().lower() != conv_id.strip().lower() and _cmux_session_is_working(surface_id):
+            return True, stop_ts
+    return False, 0.0
 
 
 def _had_stop_or_end_since(surface_id: str, conv_id: str, since_ts: float) -> bool:
@@ -1759,6 +1843,77 @@ def _sync_cmux_confirm_worker(surface_id: str) -> None:
                     _spawn_detached("--cmux-bg-recheck", surface_id, owner_pid=owner_pid)
                 return
 
+            # Branch 4: Dropped-stop self-heal (`desired is False`, `task_count == 0`).
+            # If agy-cmux-bridge already transitioned this conversation to `idle` (either
+            # flagged `stopDeliveryFailed` or cmux's session store is still stuck on
+            # `working` past the grace window) and agy reports idle with 0 tasks, flush
+            # the missed `stop` once.
+            need_idle_heal, heal_stop_ts = _dropped_stop_heal_needed(
+                surface_id, obs_conv, agent_state, task_count, desired, state, now,
+            )
+            if need_idle_heal:
+                owner_pid = _verified_worker_owner_pid(obs, state, expected_conv=obs_conv)
+                if owner_pid is None:
+                    return
+                stop_path = _stop_state_path(surface_id)
+                stop_state = _read_json_file(stop_path)
+                delivery_failed = bool(stop_state.get("stopDeliveryFailed"))
+                conv_stuck = delivery_failed or _cmux_session_is_working(obs_conv)
+                fallback_stuck = (
+                    bool(surface_id)
+                    and surface_id.strip().lower() != obs_conv.strip().lower()
+                    and _cmux_session_is_working(surface_id)
+                )
+                cwd_val = obs_cwd or str(state.get("cwd") or "")
+                ok_stop = True
+                if conv_stuck:
+                    stop_payload = {
+                        "conversationId": obs_conv,
+                        "session_id": obs_conv,
+                        "cwd": cwd_val,
+                        "hookEventName": "Stop",
+                        "hook_event_name": "Stop",
+                    }
+                    ok_stop = _run_cmux(
+                        ["hooks", "enqueue", "antigravity", "stop"],
+                        stdin_obj=stop_payload,
+                        extra_env={"CMUX_ANTIGRAVITY_PID": str(owner_pid)},
+                    )
+                ok_fallback = True
+                if fallback_stuck:
+                    ok_fallback = _run_cmux(
+                        ["hooks", "enqueue", "antigravity", "stop"],
+                        stdin_obj={
+                            "cwd": cwd_val,
+                            "hookEventName": "Stop",
+                            "hook_event_name": "Stop",
+                        },
+                        extra_env={"CMUX_ANTIGRAVITY_PID": str(owner_pid)},
+                    )
+                if ok_stop and ok_fallback:
+                    healed_now = time.time()
+                    stop_state = _read_json_file(stop_path)
+                    if (
+                        stop_state
+                        and stop_state.get("stopDeliveryFailed")
+                        and str(stop_state.get("convId") or "").strip() == obs_conv
+                        and str(stop_state.get("phase") or "").strip().lower() == "idle"
+                    ):
+                        stop_state = dict(stop_state)
+                        stop_state.pop("stopDeliveryFailed", None)
+                        _write_json_atomic(stop_path, stop_state)
+                    state = dict(state)
+                    state.update({
+                        "lastIdleHealTs": healed_now,
+                        "lastIdleHealStopTs": heal_stop_ts,
+                        "cwd": cwd_val,
+                        "ownerPid": owner_pid,
+                        "ownerConvId": obs_conv,
+                        "ts": healed_now,
+                    })
+                    _write_json_atomic(state_path, state)
+                return
+
             return
     finally:
         _release_file_lock(dispatch_lock)
@@ -1788,9 +1943,11 @@ def sync_cmux_confirmation(payload: dict, payload_valid: bool) -> None:
     if not obs_path or not state_path:
         return
 
-    # Ultra-fast hot path: when neither pending nor running background tasks and no prior state exists, do zero I/O.
+    # Ultra-fast hot path: when neither pending nor running background tasks and no prior state exists,
+    # do zero I/O unless a dropped-stop heal is needed for an already-idle stop state.
     if not is_pending and task_count == 0 and not os.path.exists(obs_path) and not os.path.exists(state_path):
-        return
+        if not _dropped_stop_heal_needed(surface_id, conv_id, agent_state, task_count, is_pending, {}, time.time())[0]:
+            return
 
     now = time.time()
     obs = _read_json_file(obs_path)
@@ -1828,6 +1985,21 @@ def sync_cmux_confirmation(payload: dict, payload_valid: bool) -> None:
         or (effective_conv != prev_conv)
     )
 
+    prev_state_active = prev_agent_state in ACTIVE_AGENT_STATES
+    cur_state_active = agent_state in ACTIVE_AGENT_STATES
+    last_idle_heal = _as_float(state.get("lastIdleHealTs"))
+    idle_heal_due = False
+    if (
+        not is_pending
+        and task_count == 0
+        and not cur_state_active
+        and agent_state not in BLOCKED_AGENT_STATES
+        and (obs_changed or (now - max(last_idle_heal, last_spawn)) >= RETRY_DISPATCH_BACKOFF_SECS)
+    ):
+        idle_heal_due, _ = _dropped_stop_heal_needed(
+            surface_id, effective_conv, agent_state, task_count, is_pending, state, now,
+        )
+
     if (
         not is_pending
         and task_count == 0
@@ -1836,6 +2008,7 @@ def sync_cmux_confirmation(payload: dict, payload_valid: bool) -> None:
         and not need_settle
         and not bg_asserted
         and not obs_changed
+        and not idle_heal_due
     ):
         return
 
@@ -1843,8 +2016,6 @@ def sync_cmux_confirmation(payload: dict, payload_valid: bool) -> None:
     clobbered = applied and is_pending and _bridge_clobbered_since(surface_id, applied_at)
     bg_active = (not is_pending) and (task_count > 0)
     bg_edge = (task_count > 0) != (prev_task_count > 0)
-    prev_state_active = prev_agent_state in ACTIVE_AGENT_STATES
-    cur_state_active = agent_state in ACTIVE_AGENT_STATES
     bg_turn_yielded = bg_active and prev_state_active and (not cur_state_active)
     bg_check_due = (
         bg_active
@@ -1858,6 +2029,7 @@ def sync_cmux_confirmation(payload: dict, payload_valid: bool) -> None:
         or ((not is_pending) and (applied or need_mark_read or need_settle))
         or bg_cleared
         or (bg_active and (bg_edge or bg_turn_yielded or bg_check_due or (not obs)))
+        or idle_heal_due
     )
     idle_settle_due = (
         (not is_pending)
@@ -1876,6 +2048,7 @@ def sync_cmux_confirmation(payload: dict, payload_valid: bool) -> None:
         or bg_turn_yielded
         or bg_cleared
         or bg_check_due
+        or (idle_heal_due and obs_changed)
     )
     retry_due = (now - last_spawn) >= RETRY_DISPATCH_BACKOFF_SECS
     # Always dispatch on any pending edge even if an in-flight worker hasn't persisted

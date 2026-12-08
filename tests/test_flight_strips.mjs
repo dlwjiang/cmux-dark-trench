@@ -323,3 +323,123 @@ for (const wUnread of UNREAD_COUNTS) {
 }
 
 console.log(`PASS flight-strips.js invariants: ${casesChecked} exhaustive workspace configurations + 3 regression scenarios verified.`);
+
+// ---------------------------------------------------------------------------
+// 4. Phantom `fallback-*` / surface-ID ghost regressions
+// ---------------------------------------------------------------------------
+{
+  // 4a. Theory A Marketing: surface with ONLY an antigravity `fallback-*` working ghost
+  //     (from cmux built-in hook empty-stdin retry) MUST demote to `idle` (`ready`), not `work`.
+  const mOnlyGhost = buildWorkspaceModel(
+    {
+      id: "ws-tam",
+      title: "Theory A Marketing",
+      directory: "/Users/me/Documents/GitHub/TheoryAProduction",
+      selected: false,
+      unread: 0,
+      tabs: [
+        { surfaceId: "E73FCB47-5359-4AA5-A331-87B3EC8B8C6B", title: "we previously had some posts on...", directory: "/Users/me/Documents/GitHub/TheoryAProduction", focused: false, hasUnread: false },
+      ],
+      agents: [
+        {
+          id: "fallback-3dec79fefbaefedc",
+          sessionId: "fallback-3dec79fefbaefedc",
+          kind: "antigravity",
+          surfaceId: "E73FCB47-5359-4AA5-A331-87B3EC8B8C6B",
+          status: "working",
+          sinceEpoch: NOW - 3600,
+          lastActivityAt: NOW - 3600,
+        },
+      ],
+    },
+    0,
+    NOW
+  );
+  assert.equal(mOnlyGhost.agentSurfaces.length, 1);
+  assert.equal(mOnlyGhost.agentSurfaces[0].status, "idle", "Antigravity fallback-* working ghost must demote to idle");
+  assert.equal(mOnlyGhost.agentSurfaces[0].rightText, "ready · 1h");
+
+  // 4b. Real UUID antigravity session (idle 11s later) + fallback-* working ghost on same surface:
+  //     real idle session immediately wins with zero 180s stall.
+  const mRealAndGhost = buildWorkspaceModel(
+    {
+      id: "ws-tam2",
+      title: "Theory A Marketing",
+      directory: "/Users/me/Documents/GitHub/TheoryAProduction",
+      selected: false,
+      unread: 0,
+      tabs: [
+        { surfaceId: "s-e73", title: "we previously had some posts on...", directory: "/Users/me/Documents/GitHub/TheoryAProduction", focused: false, hasUnread: false },
+      ],
+      agents: [
+        {
+          id: "antigravity/fallback-3dec79fefbaefedc",
+          sessionId: "fallback-3dec79fefbaefedc",
+          kind: "antigravity",
+          surfaceId: "s-e73",
+          status: "working",
+          lastActivityAt: NOW - 20,
+        },
+        {
+          id: "d2a37a6a-28cb-4170-9fa9-d2b80e24cadc",
+          sessionId: "d2a37a6a-28cb-4170-9fa9-d2b80e24cadc",
+          kind: "antigravity",
+          surfaceId: "s-e73",
+          status: "idle",
+          lastActivityAt: NOW - 9,
+        },
+      ],
+    },
+    0,
+    NOW
+  );
+  assert.equal(mRealAndGhost.agentSurfaces[0].status, "idle", "Real idle session must beat fallback-* working ghost immediately");
+
+  // 4c. Real UUID antigravity session (working) + fallback-* idle ghost -> real working wins.
+  const mRealWorking = buildWorkspaceModel(
+    {
+      id: "ws-real-work",
+      title: "Active",
+      directory: "/repo",
+      selected: false,
+      unread: 0,
+      tabs: [
+        { surfaceId: "s-1", title: "real work", directory: "/repo", focused: false, hasUnread: false },
+      ],
+      agents: [
+        { id: "fallback-aaa", sessionId: "fallback-aaa", kind: "antigravity", surfaceId: "s-1", status: "idle", lastActivityAt: NOW - 1 },
+        { id: "b4fbb4eb-f62c-45f0-bef9-60d3b8685e72", sessionId: "b4fbb4eb-f62c-45f0-bef9-60d3b8685e72", kind: "antigravity", surfaceId: "s-1", status: "working", sinceEpoch: NOW - 30, lastActivityAt: NOW - 5 },
+      ],
+    },
+    0,
+    NOW
+  );
+  assert.equal(mRealWorking.agentSurfaces[0].status, "work", "Real working session must beat fallback-* idle ghost");
+
+  // 4d. Non-Antigravity CLI (e.g. codex) alone with fallback-* stays working (no false demotion),
+  //     but real same-kind named session still supersedes it.
+  const mCodexFallback = buildWorkspaceModel(
+    {
+      id: "ws-codex",
+      title: "Codex",
+      directory: "/repo",
+      selected: false,
+      unread: 0,
+      tabs: [
+        { surfaceId: "s-c1", title: "codex", directory: "/repo", focused: false, hasUnread: false },
+        { surfaceId: "s-c2", title: "codex", directory: "/repo", focused: false, hasUnread: false },
+      ],
+      agents: [
+        { id: "fallback-c1", sessionId: "fallback-c1", kind: "codex", surfaceId: "s-c1", status: "working", lastActivityAt: NOW - 10 },
+        { id: "fallback-c2", sessionId: "fallback-c2", kind: "codex", surfaceId: "s-c2", status: "working", lastActivityAt: NOW - 10 },
+        { id: "01a23117-87c4-7223-b193-a12115549701", sessionId: "01a23117-87c4-7223-b193-a12115549701", kind: "codex", surfaceId: "s-c2", status: "idle", lastActivityAt: NOW - 5 },
+      ],
+    },
+    0,
+    NOW
+  );
+  const byId = new Map(mCodexFallback.agentSurfaces.map((r) => [r.surfaceId, r]));
+  assert.equal(byId.get("s-c1").status, "work");
+  assert.equal(byId.get("s-c2").status, "idle");
+  console.log("PASS fallback-* phantom ghost regressions (4 cases)");
+}

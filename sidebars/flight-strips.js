@@ -191,8 +191,33 @@ function agentSessionKey(a) {
   return normId(a?.sessionId || a?.id);
 }
 
+function isFallbackSession(a) {
+  const surf = normId(a?.surfaceId);
+  for (const rawKey of [a?.sessionId, a?.id]) {
+    const sk = normId(rawKey);
+    if (!sk) continue;
+    if (sk.startsWith("fallback-") || sk.includes("/fallback-") || sk.includes(":fallback-")) {
+      return true;
+    }
+    if (surf && (sk === surf || sk.endsWith("/" + surf) || sk.endsWith(":" + surf))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function pickBetterAgent(prev, cur) {
   if (!prev) return cur;
+  const sameKind = canonicalAgentKind(prev) === canonicalAgentKind(cur);
+  if (sameKind) {
+    const prevFallback = isFallbackSession(prev);
+    const curFallback = isFallbackSession(cur);
+    // A real named session (UUID) always supersedes a cmux empty-stdin fallback
+    // ghost (`fallback-*` or surface-ID keyed) on the same surface & CLI kind.
+    if (prevFallback !== curFallback) {
+      return prevFallback ? cur : prev;
+    }
+  }
   const pr = agentRank(prev);
   const cr = agentRank(cur);
   const prevTs = agentTimestamp(prev);
@@ -211,7 +236,6 @@ function pickBetterAgent(prev, cur) {
         const prevSk = agentSessionKey(prev);
         const curSk = agentSessionKey(cur);
         const sameSession = Boolean(prevSk && curSk && prevSk === curSk);
-        const sameKind = canonicalAgentKind(prev) === canonicalAgentKind(cur);
         // Never let a sibling subagent's `working` record (same CLI, different
         // session) erase another session's live `needs_input` gate. Only allow
         // `working` to beat `needs_input` when the *same* session moved on
@@ -237,7 +261,6 @@ function pickBetterAgent(prev, cur) {
       if (activeRec.status === "needs_input") {
         return activeRec;
       }
-      const sameKind = canonicalAgentKind(prev) === canonicalAgentKind(cur);
       const overrideWindow = sameKind ? AGENT_SAME_KIND_IDLE_OVERRIDE_SECS : AGENT_DIFF_KIND_IDLE_OVERRIDE_SECS;
       const activeTs = prevActive ? prevTs : curTs;
       const idleTs = prevActive ? curTs : prevTs;
@@ -601,11 +624,20 @@ function buildWorkspaceModel(w, index, now) {
     }
     if (supersededByEnd) continue;
 
-    const key = normId(a.surfaceId);
+    // Antigravity (`agy`) always supplies a UUID conversationId; cmux only creates
+    // `fallback-*` / surface-ID-keyed working sessions when its built-in hook times
+    // out after draining stdin and retries with empty stdin. Demote such phantom
+    // working records to `idle` so they never stick a finished pane on `running`.
+    const effectiveAgent =
+      a.status === "working" && canonicalAgentKind(a) === "antigravity" && isFallbackSession(a)
+        ? { ...a, status: "idle" }
+        : a;
+
+    const key = normId(effectiveAgent.surfaceId);
     if (key) {
-      liveBySurface.set(key, pickBetterAgent(liveBySurface.get(key), a));
+      liveBySurface.set(key, pickBetterAgent(liveBySurface.get(key), effectiveAgent));
     } else {
-      liveNoSurface.push(a);
+      liveNoSurface.push(effectiveAgent);
     }
   }
   const liveAgents = [...liveBySurface.values(), ...liveNoSurface];

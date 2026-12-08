@@ -567,6 +567,157 @@ def test_post_ask_and_stop_preserve_active_statusline_confirm():
         ], cmds
 
 
+def test_stop_retry_and_delivery_failed_marker():
+    """Critical cmux_stop retries transient failures and marks stopDeliveryFailed if all fail."""
+    # Case 1: Transient failure on first attempt succeeds on retry -> no stopDeliveryFailed.
+    with tempfile.TemporaryDirectory(dir="/tmp") as td:
+        env, log_path = make_env(td)
+        env["AGY_CMUX_RETRY_DELAY_SECS"] = "0"
+        flag_file = os.path.join(td, "fail-once.flag")
+        open(flag_file, "w").close()
+        flaky_bin = os.path.join(td, "flaky-cmux")
+        with open(flaky_bin, "w", encoding="utf-8") as f:
+            f.write(f"""#!/bin/sh
+cat >/dev/null 2>&1 || true
+printf '%s\\t%s\\n' "${{CMUX_ANTIGRAVITY_PID:-}}" "$*" >> {log_path!r}
+if [ -f {flag_file!r} ]; then
+  rm -f {flag_file!r}
+  echo "transient busy" >&2
+  exit 1
+fi
+exit 0
+""")
+        os.chmod(flaky_bin, os.stat(flaky_bin).st_mode | stat.S_IXUSR)
+        env["CMUX_BUNDLED_CLI_PATH"] = flaky_bin
+
+        run_bridge("stop", {
+            "conversationId": "c1",
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": True,
+            "cwd": "/tmp",
+        }, env)
+        cmds = [" ".join(c["args"][2:]) for c in read_calls(log_path)]
+        assert cmds == [
+            "hooks enqueue antigravity stop",
+            "hooks enqueue antigravity stop",
+        ], cmds
+        stop_file = os.path.join(env["AGY_CMUX_BRIDGE_CACHE_DIR"], "stop-surface_test-1.json")
+        state = json.load(open(stop_file, "r", encoding="utf-8"))
+        assert state["phase"] == "idle"
+        assert not state.get("stopDeliveryFailed"), state
+
+    # Case 2: All 3 attempts fail -> marks stopDeliveryFailed and logs rc=1 in trace;
+    # next pre-invocation clears stopDeliveryFailed cleanly.
+    with tempfile.TemporaryDirectory(dir="/tmp") as td:
+        env, log_path = make_env(td, fail_cmd="stop")
+        env["AGY_CMUX_RETRY_DELAY_SECS"] = "0"
+        run_bridge("stop", {
+            "conversationId": "c1",
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": True,
+            "cwd": "/tmp",
+        }, env)
+        cmds = [" ".join(c["args"][2:]) for c in read_calls(log_path)]
+        assert cmds == [
+            "hooks enqueue antigravity stop",
+            "hooks enqueue antigravity stop",
+            "hooks enqueue antigravity stop",
+        ], cmds
+        stop_file = os.path.join(env["AGY_CMUX_BRIDGE_CACHE_DIR"], "stop-surface_test-1.json")
+        state = json.load(open(stop_file, "r", encoding="utf-8"))
+        assert state.get("stopDeliveryFailed") is True, state
+        trace_file = os.path.join(env["AGY_CMUX_BRIDGE_CACHE_DIR"], "trace.jsonl")
+        rec = json.loads(open(trace_file, "r", encoding="utf-8").read().strip().splitlines()[-1])
+        assert rec["actions"] == ["cmux_stop:err(rc=1)"], rec
+
+        env_ok = env.copy()
+        env_ok["MOCK_FAIL_CMD"] = ""
+        run_bridge("pre-invocation", {"conversationId": "c1", "cwd": "/tmp", "lastUserInput": "/help"}, env_ok)
+        state2 = json.load(open(stop_file, "r", encoding="utf-8"))
+        assert state2["phase"] == "working"
+        assert not state2.get("stopDeliveryFailed"), state2
+
+
+def test_compact_payload_and_fallback_phantom_cleanup():
+    """Bridge strips huge lastUserInput blobs, normalizes session_id, and clears stuck surface fallback ghosts."""
+    with tempfile.TemporaryDirectory(dir="/tmp") as td:
+        env, _ = make_env(td)
+        env["AGY_CMUX_RETRY_DELAY_SECS"] = "0"
+        capture_path = os.path.join(td, "capture.jsonl")
+        cap_bin = os.path.join(td, "cap-cmux")
+        with open(cap_bin, "w", encoding="utf-8") as f:
+            f.write(f"""#!/usr/bin/env python3
+import json, os, sys
+raw = sys.stdin.read()
+with open({capture_path!r}, "a", encoding="utf-8") as out:
+    out.write(json.dumps({{"args": sys.argv[1:], "stdin": raw, "pid": os.environ.get("CMUX_ANTIGRAVITY_PID", "")}}) + "\\n")
+""")
+        os.chmod(cap_bin, os.stat(cap_bin).st_mode | stat.S_IXUSR)
+        env["CMUX_BUNDLED_CLI_PATH"] = cap_bin
+
+        huge_prompt = "X" * 32000
+        run_bridge("pre-invocation", {
+            "conversationId": "c-big",
+            "cwd": "/tmp/proj",
+            "invocationNum": 0,
+            "lastUserInput": huge_prompt,
+            "transcriptPath": "/tmp/t.jsonl",
+        }, env)
+
+        # Case 1: No stuck surface fallback -> Stop emits ONLY the real session stop (no huge blob).
+        run_bridge("stop", {
+            "conversationId": "c-big",
+            "cwd": "/tmp/proj",
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": True,
+            "lastUserInput": huge_prompt,
+            "transcriptPath": "/tmp/t.jsonl",
+        }, env)
+
+        recs = [json.loads(l) for l in open(capture_path, "r", encoding="utf-8") if l.strip()]
+        enq = [r for r in recs if "enqueue" in r["args"]]
+        assert len(enq) == 2, enq
+        for r in enq:
+            assert len(r["stdin"]) < 1024, f"payload not compacted: {len(r['stdin'])} bytes"
+            body = json.loads(r["stdin"])
+            assert "lastUserInput" not in body, body
+            assert body["session_id"] == "c-big", body
+            assert body["conversationId"] == "c-big", body
+            assert body["transcriptPath"] == "/tmp/t.jsonl", body
+
+        # Case 2: Stuck surface-keyed phantom in hook-sessions.json -> Stop emits real stop + session-less cleanup stop.
+        sessions_path = os.path.join(td, "hook-sessions.json")
+        with open(sessions_path, "w", encoding="utf-8") as f:
+            json.dump({
+                "sessions": {
+                    "surface:test-1": {
+                        "sessionId": "surface:test-1",
+                        "surfaceId": "surface:test-1",
+                        "hookEventName": "UserPromptSubmit",
+                        "agentLifecycle": "running",
+                        "runtimeStatus": "running",
+                    },
+                },
+            }, f)
+        env["AGY_CMUX_HOOK_SESSIONS_PATH"] = sessions_path
+
+        open(capture_path, "w", encoding="utf-8").close()
+        run_bridge("stop", {
+            "conversationId": "c-big",
+            "cwd": "/tmp/proj",
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": True,
+        }, env)
+        recs2 = [json.loads(l) for l in open(capture_path, "r", encoding="utf-8") if l.strip()]
+        enq2 = [r for r in recs2 if "enqueue" in r["args"]]
+        assert len(enq2) == 2, enq2
+        body_real = json.loads(enq2[0]["stdin"])
+        body_ghost = json.loads(enq2[1]["stdin"])
+        assert body_real["session_id"] == "c-big", body_real
+        assert "session_id" not in body_ghost and "conversationId" not in body_ghost, body_ghost
+        assert body_ghost["hookEventName"] == "Stop", body_ghost
+
+
 if __name__ == "__main__":
     for fn in [
         test_stop_suppressed_then_pre_ask,
@@ -581,6 +732,8 @@ if __name__ == "__main__":
         test_dead_pid_resumed_session_heals_and_debounces,
         test_dead_pid_heal_retries_after_failure,
         test_post_ask_and_stop_preserve_active_statusline_confirm,
+        test_stop_retry_and_delivery_failed_marker,
+        test_compact_payload_and_fallback_phantom_cleanup,
     ]:
         fn()
         print(f"PASS: {fn.__name__}")
