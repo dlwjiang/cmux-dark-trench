@@ -718,6 +718,66 @@ with open({capture_path!r}, "a", encoding="utf-8") as out:
         assert body_ghost["hookEventName"] == "Stop", body_ghost
 
 
+def test_shell_reclaim_dead_vs_live_agy():
+    """shell-reclaim is a no-op while agy is alive, and ends session + clears locked title + unread once agy exits."""
+    with tempfile.TemporaryDirectory(dir="/tmp") as td:
+        live_pid = str(os.getpid())
+        env, log_path = make_env(td, owner_pid=live_pid)
+
+        # 1. Start and finish a turn (leaves phase="idle", unread=True, locked rename-tab, ownerPid=live_pid).
+        run_bridge("pre-invocation", {
+            "conversationId": "c-reclaim",
+            "cwd": "/tmp/kanso",
+            "invocationNum": 0,
+            "lastUserInput": "i ran cap:sync again",
+        }, env)
+        run_bridge("stop", {
+            "conversationId": "c-reclaim",
+            "cwd": "/tmp/kanso",
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": True,
+        }, env)
+        stop_file = os.path.join(env["AGY_CMUX_BRIDGE_CACHE_DIR"], "stop-surface_test-1.json")
+        state_before = json.loads(open(stop_file, "r", encoding="utf-8").read())
+        assert state_before["phase"] == "idle", state_before
+        assert state_before["ownerPid"] == int(live_pid), state_before
+
+        # Also plant a stale pending statusline confirmation with a dead PID.
+        obs_file = os.path.join(env["AGY_CMUX_BRIDGE_CACHE_DIR"], "statusline-obs-surface_test-1.json")
+        with open(obs_file, "w", encoding="utf-8") as f:
+            json.dump({"pending": True, "convId": "c-reclaim", "ownerPid": 99999999, "obsTs": time.time()}, f)
+
+        # 2. While owner agy is alive (e.g. Ctrl+Z suspended), shell-reclaim MUST be a pure no-op.
+        open(log_path, "w").close()
+        res_live = run_bridge("shell-reclaim", {}, env)
+        assert res_live.stdout == "", repr(res_live.stdout)
+        assert read_calls(log_path) == [], f"Reclaimed while live: {read_calls(log_path)}"
+        assert json.loads(open(stop_file, "r", encoding="utf-8").read())["phase"] == "idle"
+
+        # 3. Once agy exited without SessionEnd (no live owner PID), shell-reclaim ends session,
+        #    clears locked rename-tab title, marks surface read, and clears stale confirm obs.
+        env_dead = dict(env)
+        env_dead["AGY_CMUX_OWNER_PID"] = "none"
+        open(log_path, "w").close()
+        res_dead = run_bridge("shell-reclaim", {}, env_dead)
+        assert res_dead.stdout == "", repr(res_dead.stdout)
+        cmds = [" ".join(c["args"][2:]) for c in read_calls(log_path)]
+        assert cmds == [
+            "hooks enqueue antigravity session-end",
+            "tab-action --action clear_name --surface surface:test-1 --workspace ws:test-1",
+            "mark-notification-read --workspace ws:test-1 --surface surface:test-1",
+        ], cmds
+        state_after = json.loads(open(stop_file, "r", encoding="utf-8").read())
+        assert state_after["phase"] == "ended", state_after
+        assert "ownerPid" not in state_after, state_after
+        assert json.loads(open(obs_file, "r", encoding="utf-8").read())["pending"] is False
+
+        # 4. Subsequent shell-reclaim calls are zero-call no-ops.
+        open(log_path, "w").close()
+        run_bridge("shell-reclaim", {}, env_dead)
+        assert read_calls(log_path) == []
+
+
 if __name__ == "__main__":
     for fn in [
         test_stop_suppressed_then_pre_ask,
@@ -734,6 +794,7 @@ if __name__ == "__main__":
         test_post_ask_and_stop_preserve_active_statusline_confirm,
         test_stop_retry_and_delivery_failed_marker,
         test_compact_payload_and_fallback_phantom_cleanup,
+        test_shell_reclaim_dead_vs_live_agy,
     ]:
         fn()
         print(f"PASS: {fn.__name__}")

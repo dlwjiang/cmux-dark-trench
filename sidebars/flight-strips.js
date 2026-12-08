@@ -700,9 +700,11 @@ function buildWorkspaceModel(w, index, now) {
   }
 
   // Pass 3: Demote ghost agent records on panes whose title has returned to a
-  // bare shell (e.g. Ctrl-C / crashed CLI without SessionEnd). Active working
-  // or needs_input agents are only demoted if the title is an explicit bare
-  // shell executable (`zsh`/`bash`/`fish`, never a path) for > 60s.
+  // bare shell (e.g. Ctrl-C / crashed CLI without SessionEnd) OR on non-unread
+  // idle panes that are actively listening on a non-ephemeral server port
+  // (< 49152, e.g. Vite :5173 after an ungraceful agy exit locked rename-tab).
+  // Active working or needs_input agents are only demoted if the title is an
+  // explicit bare shell executable (`zsh`/`bash`/`fish`, never a path) for > 60s.
   for (let i = 0; i < tabs.length; i += 1) {
     const a = matchedAgentByTab[i];
     if (!a) continue;
@@ -714,6 +716,10 @@ function buildWorkspaceModel(w, index, now) {
       continue;
     }
     if (tabs[i] && tabs[i].hasUnread) continue;
+    if (serverPortsOf(tabs[i]).length > 0) {
+      matchedAgentByTab[i] = null;
+      continue;
+    }
     if (isPlainShellTitle(tabs[i])) {
       if (now > 0 && (ts <= 0 || (now - ts) > STALE_SHELL_AGENT_SECS)) {
         matchedAgentByTab[i] = null;

@@ -16,6 +16,8 @@ CMUX_ANTIGRAVITY_HOOKS_DISABLED=1 silencing cmux's duplicate raw hooks):
                                          and open-ask/confirm stops; forwards genuine idle
                                          Stops to cmux once (zero sleep, zero race)
   session-end     SessionEnd          -> forwards active root session-end, clears tab title
+  shell-reclaim   zsh precmd reclaim  -> ends dead agy sessions that exited without SessionEnd
+                                         and clears locked rename-tab titles once owner PID dies
 
 Transition logic lives in the pure, I/O-free FSM (`lib/bridge_fsm.py`) so every
 reachable state transition can be exhaustively model-checked.
@@ -228,23 +230,40 @@ def surfaces_mismatch(recorded_surface: str, current_surface: str) -> bool:
     return rec != cur
 
 
+_OWNER_PID_CACHE: tuple[tuple[str, str], int | None] | None = None
+
+
 def find_owning_agy_pid() -> int | None:
     """Resolve the live owning `agy` ancestor PID, or return None (fail-closed)."""
-    explicit = os.environ.get("AGY_CMUX_OWNER_PID", "").strip().lower()
+    global _OWNER_PID_CACHE
+    env_key = (
+        os.environ.get("AGY_CMUX_OWNER_PID", "").strip(),
+        os.environ.get("CMUX_ANTIGRAVITY_PID", "").strip(),
+    )
+    if _OWNER_PID_CACHE is not None and _OWNER_PID_CACHE[0] == env_key:
+        cached = _OWNER_PID_CACHE[1]
+        if cached is None or is_pid_alive(cached):
+            return cached
+
+    def _finish(val: int | None) -> int | None:
+        global _OWNER_PID_CACHE
+        _OWNER_PID_CACHE = (env_key, val)
+        return val
+
+    explicit = env_key[0].lower()
     if explicit in ("0", "none"):
-        return None
-    for env_name in ("AGY_CMUX_OWNER_PID", "CMUX_ANTIGRAVITY_PID"):
-        raw = os.environ.get(env_name, "").strip()
+        return _finish(None)
+    for raw in env_key:
         if raw.isdigit():
             pid = int(raw)
             if is_pid_alive(pid):
-                return pid
+                return _finish(pid)
 
     cur_pid = os.getppid()
     seen: set[int] = set()
     for _ in range(10):
         if cur_pid <= 1 or cur_pid in seen:
-            return None
+            return _finish(None)
         seen.add(cur_pid)
         try:
             proc = subprocess.run(
@@ -255,28 +274,107 @@ def find_owning_agy_pid() -> int | None:
                 check=False,
             )
         except Exception:
-            return None
+            return _finish(None)
         if proc.returncode != 0:
-            return None
+            return _finish(None)
         line = proc.stdout.strip()
         if not line:
-            return None
+            return _finish(None)
         parts = line.split(None, 1)
         if len(parts) != 2 or not parts[0].isdigit():
-            return None
+            return _finish(None)
         ppid = int(parts[0])
         base = os.path.basename(parts[1].strip()).lower()
         if base in AGY_PROCESS_NAMES and is_pid_alive(cur_pid):
-            return cur_pid
+            return _finish(cur_pid)
         if ppid <= 1 or ppid == cur_pid:
-            return None
+            return _finish(None)
         cur_pid = ppid
-    return None
+    return _finish(None)
 
 
 def owner_pid_env() -> dict[str, str] | None:
     pid = find_owning_agy_pid()
     return {"CMUX_ANTIGRAVITY_PID": str(pid)} if pid is not None else None
+
+
+def is_agy_pid_alive(pid: object) -> bool:
+    """Return True if `pid` is alive AND still refers to an agy/antigravity process."""
+    if not is_pid_alive(pid):
+        return False
+    try:
+        proc = subprocess.run(
+            ["/bin/ps", "-o", "comm=", "-p", str(int(pid))],
+            capture_output=True,
+            text=True,
+            timeout=0.4,
+            check=False,
+        )
+    except Exception:
+        # Fail closed when ps cannot run (e.g. restricted sandbox) so we never
+        # falsely reclaim a live session.
+        return True
+    if proc.returncode != 0:
+        # Distinguish "process just exited" from "ps failed under sandbox/permissions".
+        return is_pid_alive(pid)
+    base = os.path.basename(proc.stdout.strip()).lower()
+    if not base:
+        return False
+    return base in AGY_PROCESS_NAMES
+
+
+def check_owner_agy_alive(surface_id: str, raw_prev: dict, conv_id: str) -> bool:
+    """Return True if a live agy process still owns this surface (fail-closed)."""
+    explicit = os.environ.get("AGY_CMUX_OWNER_PID", "").strip().lower()
+    if explicit in ("0", "none"):
+        return False
+    if find_owning_agy_pid() is not None:
+        return True
+
+    candidate_pids: list[object] = []
+    if isinstance(raw_prev, dict):
+        candidate_pids.append(raw_prev.get("ownerPid"))
+
+    if conv_id:
+        sessions_doc = read_json_file(hook_sessions_path())
+        sessions = sessions_doc.get("sessions")
+        if isinstance(sessions, dict):
+            entry = sessions.get(conv_id)
+            if isinstance(entry, dict):
+                candidate_pids.append(entry.get("pid"))
+
+    for path_fn in (confirm_obs_path, confirm_state_path):
+        doc = read_json_file(path_fn(surface_id))
+        if isinstance(doc, dict):
+            candidate_pids.append(doc.get("ownerPid"))
+
+    for cand in candidate_pids:
+        if is_agy_pid_alive(cand):
+            return True
+    return False
+
+
+def clear_stale_confirm_files(surface_id: str, now: float) -> None:
+    """Clear pending statusline confirmation markers once the owning agy is dead."""
+    obs_path = confirm_obs_path(surface_id)
+    obs = read_json_file(obs_path)
+    if obs.get("pending") is True and not is_agy_pid_alive(obs.get("ownerPid")):
+        updated_obs = dict(obs)
+        updated_obs.update({"pending": False, "obsTs": now})
+        write_json_atomic(obs_path, updated_obs)
+
+    conf_path = confirm_state_path(surface_id)
+    conf = read_json_file(conf_path)
+    if (conf.get("appliedPending") or conf.get("needMarkRead") or conf.get("needSettle")) and not is_agy_pid_alive(conf.get("ownerPid")):
+        updated_conf = dict(conf)
+        updated_conf.update({
+            "appliedPending": False,
+            "needMarkRead": False,
+            "needSettle": False,
+            "settleConvId": "",
+            "ts": now,
+        })
+        write_json_atomic(conf_path, updated_conf)
 
 
 def resolve_cmux_bin() -> str:
@@ -914,6 +1012,11 @@ def dispatch_event(mode: str, payload: dict) -> None:
             if (mode == "pre-invocation" and not subagent)
             else False
         )
+        owner_alive = (
+            check_owner_agy_alive(surface_id, raw_prev, prev_state.conv_id or conv_for_checks)
+            if mode == "shell-reclaim"
+            else False
+        )
 
         ext = ExternalContext(
             now=now,
@@ -921,12 +1024,28 @@ def dispatch_event(mode: str, payload: dict) -> None:
             has_statusline_confirm=has_confirm,
             statusline_confirm_applied=confirm_applied,
             needs_pid_heal=needs_heal,
+            owner_agy_alive=owner_alive,
         )
         res = step(prev_state, mode, payload, ext)
 
         persisted_doc = res.state.to_dict(res.state_extra) if res.persist else None
         if persisted_doc is not None:
+            if res.state.phase in ("working", "blocked", "idle"):
+                cur_owner = find_owning_agy_pid()
+                if cur_owner is not None:
+                    persisted_doc["ownerPid"] = cur_owner
+                elif (
+                    isinstance(raw_prev.get("ownerPid"), int)
+                    and not isinstance(raw_prev.get("ownerPid"), bool)
+                    and (not prev_state.conv_id or prev_state.conv_id == res.state.conv_id)
+                ):
+                    persisted_doc["ownerPid"] = raw_prev["ownerPid"]
+            elif res.state.phase == "ended":
+                persisted_doc.pop("ownerPid", None)
             write_json_atomic(stop_state_path(surface_id), persisted_doc)
+
+        if mode == "shell-reclaim" and res.note == "shell-reclaimed":
+            clear_stale_confirm_files(surface_id, now)
 
         executed: list[str] = []
         stop_delivery_failed = False
@@ -982,6 +1101,8 @@ def dispatch_event(mode: str, payload: dict) -> None:
 
 def read_payload() -> dict:
     try:
+        if sys.stdin is None or sys.stdin.isatty():
+            return {}
         raw = sys.stdin.read().strip()
         if not raw:
             return {}
@@ -1009,9 +1130,12 @@ def main() -> None:
         "post-ask",
         "stop",
         "session-end",
+        "shell-reclaim",
     ):
         dispatch_event(mode, payload)
 
+    if mode == "shell-reclaim":
+        return
     if mode == "pre-ask":
         print(json.dumps({"decision": "allow"}))
     else:

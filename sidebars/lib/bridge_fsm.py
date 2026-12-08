@@ -221,6 +221,7 @@ class ExternalContext:
     has_statusline_confirm: bool = False
     statusline_confirm_applied: bool = False
     needs_pid_heal: bool = False
+    owner_agy_alive: bool = False
 
 
 @dataclass(frozen=True)
@@ -254,6 +255,7 @@ def step(
       - post-ask
       - stop
       - session-end
+      - shell-reclaim
     """
     now = ext.now
     subagent = is_subagent_payload(payload)
@@ -817,10 +819,17 @@ def step(
                 note="session-end-ignored-stale-conv",
                 persist=False,
             )
-        remaining_asks, _ = remove_pending_asks_for_conv(pending, conv_id)
+        end_conv = conv_id or state.conv_id
+        remaining_asks, _ = remove_pending_asks_for_conv(pending, end_conv)
+        end_actions: list[Action] = [
+            Action("cmux_session_end", {"payload": payload, "convId": end_conv, "cwd": ext.cwd}),
+            Action("clear_tab_title", {"convId": end_conv}),
+        ]
+        if state.unread or state.phase == "blocked":
+            end_actions.append(Action("mark_surface_read"))
         next_state = SurfaceState(
             phase="ended",
-            conv_id=conv_id or state.conv_id,
+            conv_id=end_conv,
             pending_asks=remaining_asks,
             last_event="SessionEnd",
             ts=now,
@@ -830,11 +839,58 @@ def step(
         )
         return TransitionResult(
             state=next_state,
-            actions=(
-                Action("cmux_session_end", {"payload": payload}),
-                Action("clear_tab_title", {"convId": conv_id}),
-            ),
+            actions=tuple(end_actions),
             note="session-ended",
+        )
+
+    # ------------------------------------------------------------------
+    # 8. ShellReclaim (interactive zsh precmd regained the PTY after an
+    #    ungraceful agy exit without SessionEnd, e.g. Ctrl+C / Ctrl+D / crash)
+    # ------------------------------------------------------------------
+    if mode == "shell-reclaim":
+        if ext.owner_agy_alive:
+            return TransitionResult(
+                state=state,
+                actions=(),
+                note="shell-reclaim-owner-alive",
+                persist=False,
+            )
+        if state.phase in ("none", "ended"):
+            return TransitionResult(
+                state=state,
+                actions=(),
+                note="shell-reclaim-noop",
+                persist=False,
+            )
+        reclaim_conv = state.conv_id or conv_id
+        reclaim_payload = {
+            "conversationId": reclaim_conv,
+            "conversation_id": reclaim_conv,
+            "session_id": reclaim_conv,
+            "cwd": ext.cwd,
+            "hookEventName": "SessionEnd",
+            "hook_event_name": "SessionEnd",
+        }
+        reclaim_actions: list[Action] = [
+            Action("cmux_session_end", {"payload": reclaim_payload, "convId": reclaim_conv, "cwd": ext.cwd}),
+            Action("clear_tab_title", {"convId": reclaim_conv}),
+        ]
+        if state.unread or state.phase == "blocked":
+            reclaim_actions.append(Action("mark_surface_read"))
+        next_state = SurfaceState(
+            phase="ended",
+            conv_id=reclaim_conv,
+            pending_asks={},
+            last_event="SessionEnd",
+            ts=now,
+            unread=False,
+            active_workers={},
+            swarm_active=False,
+        )
+        return TransitionResult(
+            state=next_state,
+            actions=tuple(reclaim_actions),
+            note="shell-reclaimed",
         )
 
     return TransitionResult(state=state, actions=(), note=f"unknown-mode:{mode}", persist=False)

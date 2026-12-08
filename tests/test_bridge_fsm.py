@@ -73,9 +73,10 @@ def all_abstract_events() -> list[tuple[str, dict]]:
         ("stop", {"conversationId": "rootA", "cwd": "/repo", "fullyIdle": True, "terminationReason": "NO_TOOL_CALL"}),
         ("stop", {"conversationId": "rootA", "cwd": "/repo", "fullyIdle": True, "terminationReason": "TERMINAL_CUSTOM_HOOK"}),
         ("stop", {"conversationId": "rootA", "cwd": "/repo", "terminationReason": "NO_TOOL_CALL"}),
-        # SessionEnd (active and stale)
+        # SessionEnd (active and stale) & zsh precmd shell-reclaim
         ("session-end", {"conversationId": "rootA", "cwd": "/repo"}),
         ("session-end", {"conversationId": "rootB", "cwd": "/repo"}),
+        ("shell-reclaim", {"cwd": "/repo"}),
         # Subagent non-ask events (root phase/unread isolated; worker count tracked only while working/blocked)
         ("session-start", {"conversationId": "child1", "parentConversationId": "rootA", "rootConversationId": "rootA"}),
         ("pre-invocation", {"conversationId": "child1", "parentConversationId": "rootA", "rootConversationId": "rootA", "lastUserInput": "subagent prompt"}),
@@ -90,10 +91,11 @@ def all_abstract_events() -> list[tuple[str, dict]]:
 
 def all_external_contexts() -> list[ExternalContext]:
     return [
-        ExternalContext(now=NOW, cwd="/repo", has_statusline_confirm=False, statusline_confirm_applied=False, needs_pid_heal=False),
-        ExternalContext(now=NOW, cwd="/repo", has_statusline_confirm=True, statusline_confirm_applied=False, needs_pid_heal=False),
-        ExternalContext(now=NOW, cwd="/repo", has_statusline_confirm=True, statusline_confirm_applied=True, needs_pid_heal=False),
-        ExternalContext(now=NOW, cwd="/repo", has_statusline_confirm=False, statusline_confirm_applied=False, needs_pid_heal=True),
+        ExternalContext(now=NOW, cwd="/repo", has_statusline_confirm=False, statusline_confirm_applied=False, needs_pid_heal=False, owner_agy_alive=False),
+        ExternalContext(now=NOW, cwd="/repo", has_statusline_confirm=True, statusline_confirm_applied=False, needs_pid_heal=False, owner_agy_alive=False),
+        ExternalContext(now=NOW, cwd="/repo", has_statusline_confirm=True, statusline_confirm_applied=True, needs_pid_heal=False, owner_agy_alive=False),
+        ExternalContext(now=NOW, cwd="/repo", has_statusline_confirm=False, statusline_confirm_applied=False, needs_pid_heal=True, owner_agy_alive=False),
+        ExternalContext(now=NOW, cwd="/repo", has_statusline_confirm=False, statusline_confirm_applied=False, needs_pid_heal=False, owner_agy_alive=True),
     ]
 
 
@@ -154,6 +156,22 @@ def assert_transition_invariants(
     if mode == "session-end" and not sub and conv_id and prev.conv_id and conv_id != prev.conv_id:
         assert nxt == prev, f"I5 violated: stale SessionEnd mutated state: {prev} -> {nxt}"
         assert kinds == [], f"I5 violated: stale SessionEnd emitted actions: {kinds}"
+
+    # I8: ShellReclaim safety (never kills live agy) & completeness (reclaims every dead active/idle phase).
+    if mode == "shell-reclaim" and not sub:
+        if ext.owner_agy_alive or prev.phase in ("none", "ended"):
+            assert nxt == prev, f"I8 violated: shell-reclaim mutated live/noop state: {prev} -> {nxt}"
+            assert kinds == [], f"I8 violated: shell-reclaim emitted actions on live/noop: {kinds}"
+            assert res.persist is False, "I8 violated: shell-reclaim requested persist on live/noop"
+        else:
+            assert nxt.phase == "ended", f"I8 violated: shell-reclaim did not end surface: {prev} -> {nxt}"
+            assert nxt.unread is False, f"I8 violated: shell-reclaim left unread=True: {nxt}"
+            assert nxt.pending_asks == {}, f"I8 violated: shell-reclaim left pending_asks: {nxt}"
+            assert nxt.active_workers == {} and nxt.swarm_active is False, f"I8 violated: shell-reclaim left workers: {nxt}"
+            assert "cmux_session_end" in kinds, f"I8 violated: missing cmux_session_end: {kinds}"
+            assert "clear_tab_title" in kinds, f"I8 violated: missing clear_tab_title: {kinds}"
+            if prev.unread or prev.phase == "blocked":
+                assert "mark_surface_read" in kinds, f"I8 violated: missing mark_surface_read: {kinds}"
 
     return nxt
 

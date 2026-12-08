@@ -244,6 +244,7 @@ const NOW = 1796621400;
 const AGENT_STATES = ["needs_input", "working", "idle", null];
 const UNREAD_COUNTS = [0, 1, 2];
 const BOOL = [false, true];
+const PORT_SETS = [[], [5173]];
 const TIER = { blocked: 0, work: 1, attn: 2, idle: 3, unknown: 4, serving: 5, shell: 6 };
 
 let casesChecked = 0;
@@ -253,68 +254,74 @@ for (const wUnread of UNREAD_COUNTS) {
     for (const s1 of AGENT_STATES) {
       for (const u0 of BOOL) {
         for (const u1 of BOOL) {
-          for (const focusedIdx of [-1, 0, 1]) {
-            const tabs = [
-              { surfaceId: "t0", title: s0 ? "task zero" : "zsh", directory: "/repo", focused: focusedIdx === 0, hasUnread: u0 },
-              { surfaceId: "t1", title: s1 ? "task one" : "zsh", directory: "/repo", focused: focusedIdx === 1, hasUnread: u1 },
-            ];
-            const agents = [];
-            if (s0) agents.push({ id: "a0", surfaceId: "t0", status: s0, sinceEpoch: NOW - 30, lastActivityAt: NOW - 30 });
-            if (s1) {
-              const age1 = s1 === "idle" ? 36000 : 120;
-              agents.push({ id: "a1", surfaceId: "t1", status: s1, sinceEpoch: NOW - age1, lastActivityAt: NOW - age1 });
+          for (const p0 of PORT_SETS) {
+            for (const focusedIdx of [-1, 0, 1]) {
+              const tabs = [
+                { surfaceId: "t0", title: s0 ? "task zero" : "zsh", directory: "/repo", focused: focusedIdx === 0, hasUnread: u0, ports: p0 },
+                { surfaceId: "t1", title: s1 ? "task one" : "zsh", directory: "/repo", focused: focusedIdx === 1, hasUnread: u1, ports: [] },
+              ];
+              const agents = [];
+              if (s0) agents.push({ id: "a0", surfaceId: "t0", status: s0, sinceEpoch: NOW - 30, lastActivityAt: NOW - 30 });
+              if (s1) {
+                const age1 = s1 === "idle" ? 36000 : 120;
+                agents.push({ id: "a1", surfaceId: "t1", status: s1, sinceEpoch: NOW - age1, lastActivityAt: NOW - age1 });
+              }
+
+              const model = buildWorkspaceModel(
+                {
+                  id: "ws-prop",
+                  title: "PropTest",
+                  directory: "/repo",
+                  selected: focusedIdx >= 0,
+                  unread: wUnread,
+                  tabs,
+                  agents,
+                },
+                0,
+                NOW
+              );
+
+              const all = [...model.agentSurfaces, ...model.shellSurfaces];
+              const byId = new Map(all.map((r) => [r.surfaceId, r]));
+
+              // I6: No row may EVER be `attn` unless its own tab has `hasUnread === true` AND `wUnread > 0`.
+              for (const [idx, tabHasUnread, rawAgentStatus, tabPorts] of [
+                ["t0", u0, s0, p0],
+                ["t1", u1, s1, []],
+              ]) {
+                const row = byId.get(idx);
+                assert.ok(row, `Row ${idx} missing`);
+                if (row.status === "attn") {
+                  assert.equal(tabHasUnread, true, `I6 violated: row ${idx} marked attn with tab.hasUnread=false (wUnread=${wUnread}, raw=${rawAgentStatus})`);
+                  assert.ok(wUnread > 0, `I6 violated: row ${idx} marked attn with wUnread=0`);
+                  assert.notEqual(rawAgentStatus, "working", `I6 violated: working row marked attn`);
+                  assert.notEqual(rawAgentStatus, "needs_input", `I6 violated: blocked row marked attn`);
+                }
+                // I7a: Priority guarantees
+                if (rawAgentStatus === "needs_input") {
+                  assert.equal(row.status, "blocked", `I7 violated: needs_input did not render blocked`);
+                }
+                if (rawAgentStatus === "working") {
+                  assert.equal(row.status, "work", `I7 violated: working did not render work`);
+                }
+                // I9: Non-unread idle or shell tab with a live server port MUST render `serving`.
+                if ((rawAgentStatus === null || rawAgentStatus === "idle") && !tabHasUnread && tabPorts.length > 0) {
+                  assert.equal(row.status, "serving", `I9 violated: live server port hidden behind ${row.status}`);
+                }
+              }
+
+              // I7b: Tier sort monotonicity within agentSurfaces and shellSurfaces
+              for (const group of [model.agentSurfaces, model.shellSurfaces]) {
+                for (let i = 1; i < group.length; i++) {
+                  assert.ok(
+                    TIER[group[i - 1].status] <= TIER[group[i].status],
+                    `I7b violated: unsorted tiers ${group.map((g) => g.status).join(",")}`
+                  );
+                }
+              }
+
+              casesChecked++;
             }
-
-            const model = buildWorkspaceModel(
-              {
-                id: "ws-prop",
-                title: "PropTest",
-                directory: "/repo",
-                selected: focusedIdx >= 0,
-                unread: wUnread,
-                tabs,
-                agents,
-              },
-              0,
-              NOW
-            );
-
-            const all = [...model.agentSurfaces, ...model.shellSurfaces];
-            const byId = new Map(all.map((r) => [r.surfaceId, r]));
-
-            // I6: No row may EVER be `attn` unless its own tab has `hasUnread === true` AND `wUnread > 0`.
-            for (const [idx, tabHasUnread, rawAgentStatus] of [
-              ["t0", u0, s0],
-              ["t1", u1, s1],
-            ]) {
-              const row = byId.get(idx);
-              assert.ok(row, `Row ${idx} missing`);
-              if (row.status === "attn") {
-                assert.equal(tabHasUnread, true, `I6 violated: row ${idx} marked attn with tab.hasUnread=false (wUnread=${wUnread}, raw=${rawAgentStatus})`);
-                assert.ok(wUnread > 0, `I6 violated: row ${idx} marked attn with wUnread=0`);
-                assert.notEqual(rawAgentStatus, "working", `I6 violated: working row marked attn`);
-                assert.notEqual(rawAgentStatus, "needs_input", `I6 violated: blocked row marked attn`);
-              }
-              // I7a: Priority guarantees
-              if (rawAgentStatus === "needs_input") {
-                assert.equal(row.status, "blocked", `I7 violated: needs_input did not render blocked`);
-              }
-              if (rawAgentStatus === "working") {
-                assert.equal(row.status, "work", `I7 violated: working did not render work`);
-              }
-            }
-
-            // I7b: Tier sort monotonicity within agentSurfaces and shellSurfaces
-            for (const group of [model.agentSurfaces, model.shellSurfaces]) {
-              for (let i = 1; i < group.length; i++) {
-                assert.ok(
-                  TIER[group[i - 1].status] <= TIER[group[i].status],
-                  `I7b violated: unsorted tiers ${group.map((g) => g.status).join(",")}`
-                );
-              }
-            }
-
-            casesChecked++;
           }
         }
       }
@@ -442,4 +449,53 @@ console.log(`PASS flight-strips.js invariants: ${casesChecked} exhaustive worksp
   assert.equal(byId.get("s-c1").status, "work");
   assert.equal(byId.get("s-c2").status, "idle");
   console.log("PASS fallback-* phantom ghost regressions (4 cases)");
+}
+
+// ---------------------------------------------------------------------------
+// 5. Kanso :5173 regression: live dev server port on a locked-title ghost idle pane
+// ---------------------------------------------------------------------------
+{
+  const kansoPort = buildWorkspaceModel(
+    {
+      id: "ws-kanso-port",
+      title: "Kanso",
+      directory: "/Users/me/Documents/GitHub/RWKV",
+      selected: true,
+      unread: 1,
+      tabs: [
+        // Exact Kanso bug: rename-tab locked title, dead idle agent 8h ago, Vite listening on 5173 (+ ephemeral 53773)
+        { surfaceId: "s-vite", title: "i ran cap:sync, again bc i had new changes…", directory: "/Users/me/Documents/GitHub/RWKV", focused: true, hasUnread: false, ports: [5173, 53773] },
+        // Normal idle agy with only ephemeral sidecar port 53773 MUST stay ready
+        { surfaceId: "s-agy-idle", title: "can we create a deck for understanding…", directory: "/Users/me/Documents/GitHub/RWKV", focused: false, hasUnread: false, ports: [53773] },
+        // Working agent with port 5173 MUST stay working
+        { surfaceId: "s-agy-work", title: "active agent", directory: "/Users/me/Documents/GitHub/RWKV", focused: false, hasUnread: false, ports: [5173] },
+        // Unread idle agent with port 5173 MUST keep blue attn until read
+        { surfaceId: "s-agy-unread", title: "finished agent", directory: "/Users/me/Documents/GitHub/RWKV", focused: false, hasUnread: true, ports: [5173] },
+      ],
+      agents: [
+        { id: "a-vite", kind: "antigravity", status: "idle", surfaceId: "s-vite", lastActivityAt: NOW - 8 * 3600 },
+        { id: "a-idle", kind: "antigravity", status: "idle", surfaceId: "s-agy-idle", lastActivityAt: NOW - 60 },
+        { id: "a-work", kind: "antigravity", status: "working", surfaceId: "s-agy-work", sinceEpoch: NOW - 120, lastActivityAt: NOW - 5 },
+        { id: "a-unread", kind: "antigravity", status: "idle", surfaceId: "s-agy-unread", lastActivityAt: NOW - 30 },
+      ],
+    },
+    2,
+    NOW
+  );
+  const viteRow = kansoPort.shellSurfaces.find((s) => s.surfaceId === "s-vite");
+  assert.ok(viteRow, "Locked-title ghost idle pane serving :5173 must demote to serving shell");
+  assert.equal(viteRow.status, "serving");
+  assert.equal(viteRow.rightText, ":5173");
+  assert.equal(viteRow.rightColor, "#A78BFA");
+
+  const idleRow = kansoPort.agentSurfaces.find((s) => s.surfaceId === "s-agy-idle");
+  assert.ok(idleRow, "Idle agy with only ephemeral port 53773 must stay an agent");
+  assert.equal(idleRow.status, "idle");
+
+  const workRow = kansoPort.agentSurfaces.find((s) => s.surfaceId === "s-agy-work");
+  assert.ok(workRow && workRow.status === "work", "Working agent with port must stay work");
+
+  const unreadRow = kansoPort.agentSurfaces.find((s) => s.surfaceId === "s-agy-unread");
+  assert.ok(unreadRow && unreadRow.status === "attn", "Unread idle agent with port must stay attn");
+  console.log("PASS Kanso :5173 locked-title serving port regressions (4 cases)");
 }

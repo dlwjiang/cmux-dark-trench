@@ -27,10 +27,35 @@ if [[ -n "${CMUX_WORKSPACE_ID:-}" && -n "${CMUX_SURFACE_ID:-}" \
   typeset -g _CMUX_DT_CMD_RAN=0
   # Marker file written ONLY after surface.report_tty exits 0 so a transient
   # startup failure retries cleanly instead of permanently disabling port scan.
-  typeset -g _CMUX_DT_TTY_MARKER="${TMPDIR:-/tmp}/cmux-dt-tty-${UID}-$$-${CMUX_SURFACE_ID//[^A-Za-z0-9._-]/_}"
+  typeset -g _CMUX_DT_SAFE_SURF="${CMUX_SURFACE_ID//[^A-Za-z0-9._-]/_}"
+  typeset -g _CMUX_DT_TTY_MARKER="${TMPDIR:-/tmp}/cmux-dt-tty-${UID}-$$-${_CMUX_DT_SAFE_SURF}"
+  typeset -g _CMUX_DT_AGY_BRIDGE="${HOME}/.config/cmux/sidebars/agy-cmux-bridge.py"
+  typeset -g _CMUX_DT_AGY_STOP_FILE="${AGY_CMUX_BRIDGE_CACHE_DIR:-${HOME}/.cache/cmux-agy}/stop-${_CMUX_DT_SAFE_SURF}.json"
 
   _cmux_dt_cleanup_marker() {
     [[ -n "${_CMUX_DT_TTY_MARKER:-}" ]] && rm -f "$_CMUX_DT_TTY_MARKER" 2>/dev/null || true
+  }
+
+  # Reclaim dead Antigravity sessions when zsh regains the interactive prompt
+  # after an ungraceful agy exit (Ctrl+C / Ctrl+D / crash without SessionEnd).
+  # Zero-fork fast path when no active stop-*.json exists or phase is already ended.
+  _cmux_dt_reclaim_dead_agy() {
+    [[ -x "$_CMUX_DT_AGY_BRIDGE" && -f "$_CMUX_DT_AGY_STOP_FILE" ]] || return 0
+    local _state=""
+    IFS= read -r _state < "$_CMUX_DT_AGY_STOP_FILE" 2>/dev/null || return 0
+    [[ "$_state" == *'"phase": "ended"'* || "$_state" == *'"phase":"ended"'* ]] && return 0
+    local _j
+    for _j in "${(@v)jobtexts}"; do
+      case "${_j## }" in
+        agy|agy\ *|antigravity|antigravity\ *|*/agy|*/agy\ *|*/antigravity|*/antigravity\ *)
+          return 0
+          ;;
+      esac
+    done
+    setopt local_options no_bg_nice no_monitor
+    {
+      "$_CMUX_DT_AGY_BRIDGE" shell-reclaim </dev/null >/dev/null 2>&1
+    } >/dev/null 2>&1 &!
   }
 
   _cmux_dt_report_tty_and_kick() {
@@ -67,6 +92,7 @@ if [[ -n "${CMUX_WORKSPACE_ID:-}" && -n "${CMUX_SURFACE_ID:-}" \
   }
 
   _cmux_dt_tty_precmd() {
+    _cmux_dt_reclaim_dead_agy
     if (( ! _CMUX_DT_TTY_REPORTED )) && [[ -f "$_CMUX_DT_TTY_MARKER" ]]; then
       _CMUX_DT_TTY_REPORTED=1
     fi
