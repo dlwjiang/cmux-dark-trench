@@ -1058,6 +1058,272 @@ def test_dropped_stop_self_heal_and_guards() -> None:
         assert len(read_calls(log_path)) == 1
 
 
+def test_esc_silent_cancel_settles_working_turn_after_grace() -> None:
+    # Case 1: Active foreground turn (`working` -> `idle` on Esc, no Stop hook, no further redraws)
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        my_pid = str(os.getpid())
+        env, log_path, cache_dir = make_env(tmp, owner_pid=my_pid, sync_dispatch=False)
+        env["AGY_STATUSLINE_IDLE_SETTLE_SECS"] = "0.15"
+
+        write_stop_state(cache_dir, "surface:test-sl-1", {
+            "phase": "working",
+            "event": "PreInvocation",
+            "convId": "conv-1",
+            "pendingAsks": {},
+            "askPending": False,
+            "unread": False,
+            "activeWorkers": {},
+            "swarmActive": False,
+            "swarmCount": 0,
+            "ts": time.time() - 4.0,
+        })
+        run_statusline(base_payload(agent_state="working", pending=None, task_count=0), env)
+        time.sleep(0.1)
+        assert read_calls(log_path) == []
+
+        # User hits Esc -> agy draws a single idle frame with NO Stop hook
+        run_statusline(base_payload(agent_state="idle", pending=None, task_count=0), env)
+        deadline = time.time() + 3.0
+        while time.time() < deadline and len(read_calls(log_path)) < 2:
+            time.sleep(0.04)
+        calls = read_calls(log_path)
+        assert len(calls) == 2, f"expected stop + mark-notification-read after grace: {calls}"
+        assert calls[0]["args"][-2:] == ["antigravity", "stop"], calls[0]
+        assert calls[0]["stdin"]["session_id"] == "conv-1", calls[0]
+        assert calls[0]["stdin"].get("terminationReason") == "USER_CANCELED", calls[0]
+        assert calls[0]["pid_env"] == my_pid, calls[0]
+        assert "mark-notification-read" in calls[1]["args"], calls[1]
+
+        # stop-<surface>.json updated atomically to idle
+        stop_doc = json.load(open(os.path.join(cache_dir, "stop-surface_test-sl-1.json"), "r", encoding="utf-8"))
+        assert stop_doc.get("phase") == "idle", stop_doc
+        assert stop_doc.get("event") == "Stop", stop_doc
+        assert stop_doc.get("terminationReason") == "STATUSLINE_IDLE_CANCEL", stop_doc
+
+        # Subsequent idle redraws emit ZERO extra calls
+        for _ in range(3):
+            run_statusline(base_payload(agent_state="idle", pending=None, task_count=0), env)
+        time.sleep(0.25)
+        assert len(read_calls(log_path)) == 2, read_calls(log_path)
+
+    # Case 2: Brand-new pane (no obs/state files yet) -> PreInvocation -> immediate Esc
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        my_pid = str(os.getpid())
+        env, log_path, cache_dir = make_env(tmp, owner_pid=my_pid, sync_dispatch=True)
+        env["AGY_STATUSLINE_IDLE_SETTLE_SECS"] = "0"
+        write_stop_state(cache_dir, "surface:test-sl-1", {
+            "phase": "working",
+            "event": "PreInvocation",
+            "convId": "conv-1",
+            "pendingAsks": {},
+            "activeWorkers": {},
+            "swarmActive": False,
+            "ts": time.time() - 1.0,
+        })
+        run_statusline(base_payload(agent_state="idle", pending=None, task_count=0), env)
+        calls = read_calls(log_path)
+        assert len(calls) == 2, calls
+        assert calls[0]["args"][-2:] == ["antigravity", "stop"], calls[0]
+        assert "mark-notification-read" in calls[1]["args"], calls[1]
+
+    # Case 3: PostAsk resume (with bridge-clobber timestamp slightly newer than stop.ts) -> Esc
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        my_pid = str(os.getpid())
+        env, log_path, cache_dir = make_env(tmp, owner_pid=my_pid, sync_dispatch=True)
+        env["AGY_STATUSLINE_IDLE_SETTLE_SECS"] = "0"
+        t0 = time.time() - 2.0
+        write_stop_state(cache_dir, "surface:test-sl-1", {
+            "phase": "working",
+            "event": "PostAsk",
+            "convId": "conv-1",
+            "pendingAsks": {},
+            "activeWorkers": {},
+            "swarmActive": False,
+            "ts": t0,
+        })
+        with open(os.path.join(cache_dir, "bridge-clobber-surface_test-sl-1.json"), "w", encoding="utf-8") as f:
+            json.dump({"ts": t0 + 0.05, "source": "post-ask", "convId": "conv-1"}, f)
+        run_statusline(base_payload(agent_state="idle", pending=None, task_count=0), env)
+        calls = read_calls(log_path)
+        assert len(calls) == 2, f"PostAsk with post-write clobber must still settle on Esc: {calls}"
+        assert calls[0]["args"][-2:] == ["antigravity", "stop"], calls[0]
+
+    # Case 4: Tool confirmation cancelled while stop-<surface>.json is working/PreInvocation ->
+    # Branch 2 settles stop AND updates stop-<surface>.json so no duplicate cancel stop fires.
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        my_pid = str(os.getpid())
+        env, log_path, cache_dir = make_env(tmp, owner_pid=my_pid, sync_dispatch=True)
+        env["AGY_STATUSLINE_IDLE_SETTLE_SECS"] = "0"
+        write_stop_state(cache_dir, "surface:test-sl-1", {
+            "phase": "working",
+            "event": "PreInvocation",
+            "convId": "conv-1",
+            "pendingAsks": {},
+            "activeWorkers": {},
+            "swarmActive": False,
+            "ts": time.time() - 5.0,
+        })
+        run_statusline(base_payload(agent_state="idle", pending=True, task_count=0), env)
+        run_statusline(base_payload(agent_state="idle", pending=None, task_count=0), env)
+        assert len(read_calls(log_path)) == 3, read_calls(log_path)
+        for _ in range(3):
+            run_statusline(base_payload(agent_state="idle", pending=None, task_count=0), env)
+        assert len(read_calls(log_path)) == 3, f"must not double-fire stop after confirm settle: {read_calls(log_path)}"
+
+
+def test_esc_silent_cancel_aborts_on_resume_new_turn_or_normal_stop() -> None:
+    # Case A: Transient idle blip -> agent resumes working before grace expires -> 0 calls
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        my_pid = str(os.getpid())
+        env, log_path, cache_dir = make_env(tmp, owner_pid=my_pid, sync_dispatch=False)
+        env["AGY_STATUSLINE_IDLE_SETTLE_SECS"] = "0.25"
+        write_stop_state(cache_dir, "surface:test-sl-1", {
+            "phase": "working",
+            "event": "PreInvocation",
+            "convId": "conv-1",
+            "pendingAsks": {},
+            "activeWorkers": {},
+            "swarmActive": False,
+            "ts": time.time() - 1.0,
+        })
+        run_statusline(base_payload(agent_state="idle", pending=None, task_count=0), env)
+        time.sleep(0.06)
+        run_statusline(base_payload(agent_state="working", pending=None, task_count=0), env)
+        time.sleep(0.35)
+        assert read_calls(log_path) == [], f"transient idle blip must emit zero calls: {read_calls(log_path)}"
+        stop_doc = json.load(open(os.path.join(cache_dir, "stop-surface_test-sl-1.json"), "r", encoding="utf-8"))
+        assert stop_doc.get("phase") == "working", stop_doc
+
+    # Case B: User presses Esc then immediately submits a new prompt (PreInvocation ts advances)
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        my_pid = str(os.getpid())
+        env, log_path, cache_dir = make_env(tmp, owner_pid=my_pid, sync_dispatch=False)
+        env["AGY_STATUSLINE_IDLE_SETTLE_SECS"] = "0.25"
+        write_stop_state(cache_dir, "surface:test-sl-1", {
+            "phase": "working",
+            "event": "PreInvocation",
+            "convId": "conv-1",
+            "pendingAsks": {},
+            "activeWorkers": {},
+            "swarmActive": False,
+            "ts": time.time() - 2.0,
+        })
+        run_statusline(base_payload(agent_state="idle", pending=None, task_count=0), env)
+        time.sleep(0.06)
+        # Newer PreInvocation lands before grace expires
+        write_stop_state(cache_dir, "surface:test-sl-1", {
+            "phase": "working",
+            "event": "PreInvocation",
+            "convId": "conv-1",
+            "pendingAsks": {},
+            "activeWorkers": {},
+            "swarmActive": False,
+            "ts": time.time(),
+        })
+        time.sleep(0.35)
+        assert read_calls(log_path) == [], f"new PreInvocation must abort cancel settle: {read_calls(log_path)}"
+
+    # Case C: Normal Stop hook arrives during grace -> zero duplicate stop
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        my_pid = str(os.getpid())
+        env, log_path, cache_dir = make_env(tmp, owner_pid=my_pid, sync_dispatch=False)
+        env["AGY_STATUSLINE_IDLE_SETTLE_SECS"] = "0.25"
+        write_stop_state(cache_dir, "surface:test-sl-1", {
+            "phase": "working",
+            "event": "PreInvocation",
+            "convId": "conv-1",
+            "pendingAsks": {},
+            "activeWorkers": {},
+            "swarmActive": False,
+            "ts": time.time() - 2.0,
+        })
+        run_statusline(base_payload(agent_state="idle", pending=None, task_count=0), env)
+        time.sleep(0.06)
+        write_stop_state(cache_dir, "surface:test-sl-1", {
+            "phase": "idle",
+            "event": "Stop",
+            "convId": "conv-1",
+            "pendingAsks": {},
+            "ts": time.time(),
+        })
+        time.sleep(0.35)
+        assert read_calls(log_path) == [], f"normal Stop must abort cancel settle: {read_calls(log_path)}"
+
+    # Case D: StopSuppressed (SwarmWait) lands during grace -> zero calls
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        my_pid = str(os.getpid())
+        env, log_path, cache_dir = make_env(tmp, owner_pid=my_pid, sync_dispatch=False)
+        env["AGY_STATUSLINE_IDLE_SETTLE_SECS"] = "0.25"
+        write_stop_state(cache_dir, "surface:test-sl-1", {
+            "phase": "working",
+            "event": "PreInvocation",
+            "convId": "conv-1",
+            "pendingAsks": {},
+            "activeWorkers": {},
+            "swarmActive": False,
+            "ts": time.time() - 2.0,
+        })
+        run_statusline(base_payload(agent_state="idle", pending=None, task_count=0), env)
+        time.sleep(0.06)
+        write_stop_state(cache_dir, "surface:test-sl-1", {
+            "phase": "working",
+            "event": "StopSuppressed",
+            "convId": "conv-1",
+            "pendingAsks": {},
+            "activeWorkers": {},
+            "swarmActive": True,
+            "ts": time.time(),
+        })
+        time.sleep(0.35)
+        assert read_calls(log_path) == [], f"StopSuppressed must abort cancel settle: {read_calls(log_path)}"
+
+
+def test_esc_silent_cancel_safety_guards() -> None:
+    guard_cases = [
+        ("StopSuppressed", {"phase": "working", "event": "StopSuppressed", "convId": "conv-1", "ts": time.time() - 10.0}, "idle", 0),
+        ("StopWorking", {"phase": "working", "event": "Stop", "convId": "conv-1", "ts": time.time() - 10.0}, "idle", 0),
+        ("SwarmActive", {"phase": "working", "event": "PreInvocation", "convId": "conv-1", "swarmActive": True, "ts": time.time() - 10.0}, "idle", 0),
+        ("ActiveWorkers", {"phase": "working", "event": "PreInvocation", "convId": "conv-1", "activeWorkers": {"w-1": time.time()}, "ts": time.time() - 10.0}, "idle", 0),
+        ("PendingAsk", {"phase": "working", "event": "PreInvocation", "convId": "conv-1", "pendingAsks": {"a-1": {"ts": time.time()}}, "ts": time.time() - 10.0}, "idle", 0),
+        ("ConvMismatch", {"phase": "working", "event": "PreInvocation", "convId": "conv-other", "ts": time.time() - 10.0}, "idle", 0),
+        ("UnknownAgentState", {"phase": "working", "event": "PreInvocation", "convId": "conv-1", "ts": time.time() - 10.0}, "compacting", 0),
+        ("BgTasksActive", {"phase": "working", "event": "PreInvocation", "convId": "conv-1", "ts": time.time() - 10.0}, "idle", 1),
+    ]
+    for name, stop_doc, state_str, tasks in guard_cases:
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            my_pid = str(os.getpid())
+            env, log_path, cache_dir = make_env(tmp, owner_pid=my_pid, sync_dispatch=True)
+            env["AGY_STATUSLINE_IDLE_SETTLE_SECS"] = "0"
+            write_stop_state(cache_dir, "surface:test-sl-1", stop_doc)
+            run_statusline(base_payload(agent_state=state_str, pending=None, task_count=tasks), env)
+            assert read_calls(log_path) == [], f"guard {name} must emit 0 calls: {read_calls(log_path)}"
+
+    # Esc followed immediately by /new (conv switch during grace) retires old conv via Branch 0
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        my_pid = str(os.getpid())
+        env, log_path, cache_dir = make_env(tmp, owner_pid=my_pid, sync_dispatch=True)
+        env["AGY_STATUSLINE_IDLE_SETTLE_SECS"] = "30"
+        write_stop_state(cache_dir, "surface:test-sl-1", {
+            "phase": "working",
+            "event": "PreInvocation",
+            "convId": "conv-old",
+            "pendingAsks": {},
+            "activeWorkers": {},
+            "swarmActive": False,
+            "ts": time.time() - 2.0,
+        })
+        run_statusline(base_payload(session_id="conv-old", agent_state="idle", pending=None, task_count=0), env)
+        assert read_calls(log_path) == []
+
+        run_statusline(base_payload(session_id="conv-new", agent_state="idle", pending=None, task_count=0), env)
+        calls = read_calls(log_path)
+        assert len(calls) == 1, calls
+        assert calls[0]["args"][-2:] == ["antigravity", "stop"], calls[0]
+        assert calls[0]["stdin"]["session_id"] == "conv-old", calls[0]
+        stop_doc = json.load(open(os.path.join(cache_dir, "stop-surface_test-sl-1.json"), "r", encoding="utf-8"))
+        assert stop_doc.get("phase") == "idle", stop_doc
+
+
 def main() -> None:
     tests = [
         test_steady_state_no_io,
@@ -1087,6 +1353,9 @@ def main() -> None:
         test_bg_task_respects_ruby_priority_and_conv_switch,
         test_bg_task_duplicate_stop_race_caught_by_bg_recheck,
         test_dropped_stop_self_heal_and_guards,
+        test_esc_silent_cancel_settles_working_turn_after_grace,
+        test_esc_silent_cancel_aborts_on_resume_new_turn_or_normal_stop,
+        test_esc_silent_cancel_safety_guards,
     ]
     for t in tests:
         t()

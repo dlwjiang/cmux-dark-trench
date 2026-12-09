@@ -682,6 +682,17 @@ BLOCKED_AGENT_STATES = {
     "approval",
 }
 
+IDLE_AGENT_STATES = {
+    "idle",
+    "ready",
+    "stopped",
+    "canceled",
+    "cancelled",
+}
+
+ACTIVE_WORKER_TTL_SECS = 4 * 3600
+CANCEL_ELIGIBLE_WORKING_EVENTS = {"PreInvocation", "PostAsk"}
+
 
 def _extract_task_count(payload: dict) -> int:
     for key in ("task_count", "taskCount"):
@@ -1073,9 +1084,7 @@ def _run_cmux(
         return False
 
 
-def _has_active_pending_asks(surface_id: str, now: float) -> bool:
-    """Return True if agy-cmux-bridge.py tracks an open ask_question on this surface."""
-    stop_state = _read_json_file(_stop_state_path(surface_id))
+def _has_active_pending_asks_doc(stop_state: dict, now: float) -> bool:
     raw = stop_state.get("pendingAsks")
     if isinstance(raw, dict):
         for key, val in raw.items():
@@ -1091,6 +1100,105 @@ def _has_active_pending_asks(surface_id: str, now: float) -> bool:
         if ts_f <= 0 or (now - ts_f) <= PENDING_ASK_TTL_SECS:
             return True
     return False
+
+
+def _has_active_pending_asks(surface_id: str, now: float) -> bool:
+    """Return True if agy-cmux-bridge.py tracks an open ask_question on this surface."""
+    return _has_active_pending_asks_doc(_read_json_file(_stop_state_path(surface_id)), now)
+
+
+def _has_active_workers_doc(stop_state: dict, now: float) -> bool:
+    """Return True if agy-cmux-bridge.py tracks active swarm or subagent workers."""
+    if bool(stop_state.get("swarmActive")):
+        return True
+    raw = stop_state.get("activeWorkers")
+    if isinstance(raw, dict):
+        for key, val in raw.items():
+            if not isinstance(key, str) or not key.strip():
+                continue
+            ts_f = _as_float(val)
+            if ts_f > 0 and (now - ts_f) > ACTIVE_WORKER_TTL_SECS:
+                continue
+            return True
+    return False
+
+
+def _silent_cancel_candidate(
+    surface_id: str,
+    conv_id: str,
+    agent_state: str,
+    task_count: int,
+    is_pending: bool,
+    now: float,
+) -> tuple[bool, float]:
+    """Return (eligible, stop_ts) if agy is idle while bridge is still stuck working.
+
+    Antigravity CLI (`agy`) does not emit a `Stop` hook when the user presses
+    `Esc` to cancel an in-flight turn, leaving `stop-<surface>.json` at
+    `phase == "working"` (`event in ("PreInvocation", "PostAsk")`) and cmux
+    stuck on Amber `running`. Strictly excludes `StopSuppressed` / `SwarmWait`,
+    active swarm/subagent workers, background tasks, and open Ruby gates.
+    """
+    if is_pending or task_count > 0 or not conv_id:
+        return False, 0.0
+    if agent_state not in IDLE_AGENT_STATES:
+        return False, 0.0
+    stop_path = _stop_state_path(surface_id)
+    if not stop_path or not os.path.exists(stop_path):
+        return False, 0.0
+    stop_state = _read_json_file(stop_path)
+    if str(stop_state.get("phase") or "").strip().lower() != "working":
+        return False, 0.0
+    rec_conv = str(stop_state.get("convId") or "").strip()
+    if rec_conv != conv_id:
+        return False, 0.0
+    ev = str(stop_state.get("event") or "").strip()
+    if ev not in CANCEL_ELIGIBLE_WORKING_EVENTS:
+        return False, 0.0
+    if _has_active_pending_asks_doc(stop_state, now):
+        return False, 0.0
+    if _has_active_workers_doc(stop_state, now):
+        return False, 0.0
+    return True, _as_float(stop_state.get("ts"))
+
+
+def _mark_stop_state_settled(
+    surface_id: str,
+    conv_id: str,
+    owner_pid: int | None,
+    reason: str,
+    now: float,
+) -> None:
+    """Update stuck working `stop-<surface>.json` to `idle` under dispatch.lock."""
+    stop_path = _stop_state_path(surface_id)
+    if not stop_path or not os.path.exists(stop_path):
+        return
+    cur_stop = _read_json_file(stop_path)
+    if (
+        not cur_stop
+        or str(cur_stop.get("phase") or "").strip().lower() != "working"
+        or str(cur_stop.get("convId") or "").strip() != conv_id
+        or str(cur_stop.get("event") or "").strip() not in CANCEL_ELIGIBLE_WORKING_EVENTS
+        or _has_active_pending_asks_doc(cur_stop, now)
+        or _has_active_workers_doc(cur_stop, now)
+    ):
+        return
+    settled_stop = {
+        "phase": "idle",
+        "event": "Stop",
+        "convId": conv_id,
+        "pendingAsks": {},
+        "askPending": False,
+        "unread": False,
+        "activeWorkers": {},
+        "swarmActive": False,
+        "swarmCount": 0,
+        "ts": now,
+        "terminationReason": reason,
+    }
+    if owner_pid is not None:
+        settled_stop["ownerPid"] = owner_pid
+    _write_json_atomic(stop_path, settled_stop)
 
 
 def _dropped_stop_heal_needed(
@@ -1411,6 +1519,13 @@ def _sync_cmux_confirm_worker(surface_id: str) -> None:
                         extra_env={"CMUX_ANTIGRAVITY_PID": str(old_pid)},
                     ):
                         rem_stop = False
+                        _mark_stop_state_settled(
+                            surface_id,
+                            active_old_conv,
+                            old_pid,
+                            "STATUSLINE_CONV_SWITCH_STOP",
+                            time.time(),
+                        )
 
                 state = dict(state)
                 if rem_mark_read or rem_stop:
@@ -1420,7 +1535,11 @@ def _sync_cmux_confirm_worker(surface_id: str) -> None:
                         "needMarkRead": rem_mark_read,
                         "needSettle": rem_stop,
                         "settleConvId": active_old_conv if rem_stop else "",
-                        "settleSource": "confirm" if (applied or settle_source == "confirm") else "bg",
+                        "settleSource": (
+                            "confirm"
+                            if (applied or settle_source == "confirm")
+                            else (settle_source or "bg")
+                        ),
                         "settleAnchorTs": old_anchor_ts if rem_stop else 0.0,
                         "bgAsserted": False,
                         "bgAssertedConvId": "",
@@ -1629,9 +1748,9 @@ def _sync_cmux_confirm_worker(surface_id: str) -> None:
                         return
 
                     if is_active:
-                        if settle_source == "bg":
-                            # cmux is already working from our bg heal; cancel idle settle
-                            # without emitting a redundant prompt-submit.
+                        if settle_source in ("bg", "cancel"):
+                            # cmux is already working; cancel idle settle without emitting
+                            # a redundant prompt-submit.
                             now_t = time.time()
                             state = dict(state)
                             state["needSettle"] = False
@@ -1639,7 +1758,7 @@ def _sync_cmux_confirm_worker(surface_id: str) -> None:
                             state["settleSource"] = ""
                             state["settleAnchorTs"] = 0.0
                             state["idleCheckScheduledFor"] = 0.0
-                            if task_count > 0 and agent_state not in ACTIVE_AGENT_STATES:
+                            if settle_source == "bg" and task_count > 0 and agent_state not in ACTIVE_AGENT_STATES:
                                 state["bgAsserted"] = True
                                 state["bgAssertedConvId"] = settle_conv
                                 state["bgAssertedAt"] = settle_anchor_ts or now_t
@@ -1686,6 +1805,21 @@ def _sync_cmux_confirm_worker(surface_id: str) -> None:
                             _write_json_atomic(state_path, state)
                         return
 
+                    if settle_source == "cancel":
+                        still_eligible, cur_stop_ts = _silent_cancel_candidate(
+                            surface_id, settle_conv, agent_state, task_count, False, time.time(),
+                        )
+                        if not still_eligible or (settle_anchor_ts > 0 and cur_stop_ts > settle_anchor_ts):
+                            state = dict(state)
+                            state["needSettle"] = False
+                            state["settleConvId"] = ""
+                            state["settleSource"] = ""
+                            state["settleAnchorTs"] = 0.0
+                            state["idleCheckScheduledFor"] = 0.0
+                            state["ts"] = time.time()
+                            _write_json_atomic(state_path, state)
+                            return
+
                     # Non-active / idle after clear: wait for the brief grace window so a
                     # lagging `thinking`/`running` redraw or `Stop` hook can settle naturally;
                     # if neither arrives, settle `working`/`needs_input -> idle` via `stop`.
@@ -1714,26 +1848,62 @@ def _sync_cmux_confirm_worker(surface_id: str) -> None:
                         _write_json_atomic(state_path, state)
                         return
 
+                    cwd_val = obs_cwd or str(state.get("cwd") or "")
                     stop_payload = {
                         "conversationId": settle_conv,
                         "session_id": settle_conv,
-                        "cwd": obs_cwd or str(state.get("cwd") or ""),
+                        "cwd": cwd_val,
                         "hookEventName": "Stop",
                         "hook_event_name": "Stop",
                     }
+                    if settle_source == "cancel":
+                        stop_payload["terminationReason"] = "USER_CANCELED"
                     ok_stop = _run_cmux(
                         ["hooks", "enqueue", "antigravity", "stop"],
                         stdin_obj=stop_payload,
                         extra_env={"CMUX_ANTIGRAVITY_PID": str(owner_pid)},
                     )
                     if ok_stop:
+                        if settle_source == "cancel":
+                            if (
+                                surface_id
+                                and surface_id.strip().lower() != settle_conv.strip().lower()
+                                and _cmux_session_is_working(surface_id)
+                            ):
+                                _run_cmux(
+                                    ["hooks", "enqueue", "antigravity", "stop"],
+                                    stdin_obj={
+                                        "cwd": cwd_val,
+                                        "hookEventName": "Stop",
+                                        "hook_event_name": "Stop",
+                                    },
+                                    extra_env={"CMUX_ANTIGRAVITY_PID": str(owner_pid)},
+                                )
+                            if workspace_id:
+                                _run_cmux([
+                                    "mark-notification-read",
+                                    "--workspace", workspace_id,
+                                    "--surface", surface_id,
+                                ])
+                        settled_now = time.time()
+                        _mark_stop_state_settled(
+                            surface_id,
+                            settle_conv,
+                            owner_pid,
+                            (
+                                "STATUSLINE_IDLE_CANCEL"
+                                if settle_source == "cancel"
+                                else f"STATUSLINE_{(settle_source or 'idle').upper()}_SETTLE"
+                            ),
+                            settled_now,
+                        )
                         state = dict(state)
                         state["needSettle"] = False
                         state["settleConvId"] = ""
                         state["settleSource"] = ""
                         state["settleAnchorTs"] = 0.0
                         state["idleCheckScheduledFor"] = 0.0
-                        state["ts"] = time.time()
+                        state["ts"] = settled_now
                         _write_json_atomic(state_path, state)
                     return
 
@@ -1914,6 +2084,36 @@ def _sync_cmux_confirm_worker(surface_id: str) -> None:
                     _write_json_atomic(state_path, state)
                 return
 
+            # Branch 5: Silent foreground-turn cancel (`Esc` without `Stop` hook).
+            # Bridge is still in `phase == "working"` (`PreInvocation` / `PostAsk`) with
+            # no active swarm/subagent workers or open asks, while agy reports `idle` with
+            # 0 background tasks: arm the idle-settle grace window so cmux does not stay
+            # stuck on Amber `running`.
+            cancel_eligible, cancel_stop_ts = _silent_cancel_candidate(
+                surface_id, obs_conv, agent_state, task_count, desired, now,
+            )
+            if cancel_eligible:
+                anchor_ts = max(cancel_stop_ts, _bridge_clobber_ts(surface_id))
+                if anchor_ts <= 0:
+                    anchor_ts = now
+                owner_pid = _verified_worker_owner_pid(obs, state, expected_conv=obs_conv)
+                state = dict(state)
+                state.update({
+                    "needSettle": True,
+                    "settleConvId": obs_conv,
+                    "settleSource": "cancel",
+                    "settleAnchorTs": anchor_ts,
+                    "clearedAt": now,
+                    "idleCheckScheduledFor": 0.0,
+                    "cwd": obs_cwd or str(state.get("cwd") or ""),
+                    "ts": now,
+                })
+                if owner_pid is not None:
+                    state["ownerPid"] = owner_pid
+                    state["ownerConvId"] = obs_conv
+                _write_json_atomic(state_path, state)
+                continue
+
             return
     finally:
         _release_file_lock(dispatch_lock)
@@ -1944,9 +2144,13 @@ def sync_cmux_confirmation(payload: dict, payload_valid: bool) -> None:
         return
 
     # Ultra-fast hot path: when neither pending nor running background tasks and no prior state exists,
-    # do zero I/O unless a dropped-stop heal is needed for an already-idle stop state.
+    # do zero I/O unless a dropped-stop heal or silent-cancel settle is needed.
     if not is_pending and task_count == 0 and not os.path.exists(obs_path) and not os.path.exists(state_path):
-        if not _dropped_stop_heal_needed(surface_id, conv_id, agent_state, task_count, is_pending, {}, time.time())[0]:
+        now_fast = time.time()
+        if (
+            not _dropped_stop_heal_needed(surface_id, conv_id, agent_state, task_count, is_pending, {}, now_fast)[0]
+            and not _silent_cancel_candidate(surface_id, conv_id, agent_state, task_count, is_pending, now_fast)[0]
+        ):
             return
 
     now = time.time()
@@ -2000,6 +2204,22 @@ def sync_cmux_confirmation(payload: dict, payload_valid: bool) -> None:
             surface_id, effective_conv, agent_state, task_count, is_pending, state, now,
         )
 
+    cancel_due = False
+    cancel_stop_ts = 0.0
+    if (
+        not is_pending
+        and task_count == 0
+        and not applied
+        and not need_mark_read
+        and not need_settle
+        and not bg_asserted
+        and not idle_heal_due
+        and agent_state in IDLE_AGENT_STATES
+    ):
+        cancel_due, cancel_stop_ts = _silent_cancel_candidate(
+            surface_id, effective_conv, agent_state, task_count, is_pending, now,
+        )
+
     if (
         not is_pending
         and task_count == 0
@@ -2009,6 +2229,7 @@ def sync_cmux_confirmation(payload: dict, payload_valid: bool) -> None:
         and not bg_asserted
         and not obs_changed
         and not idle_heal_due
+        and not cancel_due
     ):
         return
 
@@ -2030,6 +2251,7 @@ def sync_cmux_confirmation(payload: dict, payload_valid: bool) -> None:
         or bg_cleared
         or (bg_active and (bg_edge or bg_turn_yielded or bg_check_due or (not obs)))
         or idle_heal_due
+        or cancel_due
     )
     idle_settle_due = (
         (not is_pending)
@@ -2049,6 +2271,7 @@ def sync_cmux_confirmation(payload: dict, payload_valid: bool) -> None:
         or bg_cleared
         or bg_check_due
         or (idle_heal_due and obs_changed)
+        or (cancel_due and (obs_changed or cancel_stop_ts > last_spawn))
     )
     retry_due = (now - last_spawn) >= RETRY_DISPATCH_BACKOFF_SECS
     # Always dispatch on any pending edge even if an in-flight worker hasn't persisted
