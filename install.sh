@@ -166,6 +166,7 @@ if [[ "$INSTALL_SIDEBAR" == "true" ]]; then
   mkdir -p "${SIDEBAR_DIR}/lib"
   cp -p "${SCRIPT_DIR}/sidebars/flight-strips.js" "${SIDEBAR_DIR}/flight-strips.js"
   cp -p "${SCRIPT_DIR}/sidebars/lib/bridge_fsm.py" "${SIDEBAR_DIR}/lib/bridge_fsm.py"
+  cp -p "${SCRIPT_DIR}/sidebars/lib/turn_identity.py" "${SIDEBAR_DIR}/lib/turn_identity.py"
   cp -p "${SCRIPT_DIR}/sidebars/agy-cmux-bridge.py" "${SIDEBAR_DIR}/agy-cmux-bridge.py"
   cp -p "${SCRIPT_DIR}/sidebars/agy-title.py" "${SIDEBAR_DIR}/agy-title.py"
   cp -p "${SCRIPT_DIR}/sidebars/agy-statusline.py" "${SIDEBAR_DIR}/agy-statusline.py"
@@ -175,6 +176,7 @@ elif [[ "$WITH_AGY_HOOKS" == "true" ]]; then
   # Ensure the hook target, statusline confirmation bridge, and FSM library exist even with --no-sidebar.
   mkdir -p "${SIDEBAR_DIR}/lib"
   cp -p "${SCRIPT_DIR}/sidebars/lib/bridge_fsm.py" "${SIDEBAR_DIR}/lib/bridge_fsm.py"
+  cp -p "${SCRIPT_DIR}/sidebars/lib/turn_identity.py" "${SIDEBAR_DIR}/lib/turn_identity.py"
   cp -p "${SCRIPT_DIR}/sidebars/agy-cmux-bridge.py" "${SIDEBAR_DIR}/agy-cmux-bridge.py"
   cp -p "${SCRIPT_DIR}/sidebars/agy-statusline.py" "${SIDEBAR_DIR}/agy-statusline.py"
   chmod +x "${SIDEBAR_DIR}/agy-cmux-bridge.py" "${SIDEBAR_DIR}/agy-statusline.py"

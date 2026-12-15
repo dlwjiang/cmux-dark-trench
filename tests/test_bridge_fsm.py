@@ -45,7 +45,7 @@ def canonical_key(s: SurfaceState) -> tuple:
         for k, v in s.pending_asks.items()
     ))
     workers_sig = tuple(sorted(s.active_workers.keys()))
-    return (s.phase, s.conv_id, asks_sig, s.unread, workers_sig, s.swarm_active)
+    return (s.phase, s.conv_id, asks_sig, s.unread, workers_sig, s.swarm_active, s.last_event == "Stop")
 
 
 def all_abstract_events() -> list[tuple[str, dict]]:
@@ -139,9 +139,21 @@ def assert_transition_invariants(
             assert kinds == [], f"I2 violated: subagent emitted actions on non-active state: {kinds}"
             assert res.persist is False, f"I2 violated: subagent requested persist on non-active state"
 
+    root = payload.get("rootConversationId") or conv_id
+    switched = bool(root and prev.conv_id and root != prev.conv_id)
+    if (mode in ("pre-ask", "post-ask") or (mode in ("notification", "stop") and not sub)) and (
+        switched or prev.phase == "ended" or
+        (mode == "post-ask" and prev.last_event == "Stop" and not prev.pending_asks)
+    ):
+        assert nxt == prev and not kinds and not res.persist, f"Stale {mode} changed {prev}"
+        return nxt
+
     # I3: Ruby protection whenever child/remaining asks OR statusline confirm active.
     if not sub and mode in ("pre-invocation", "stop"):
         rem_asks, _ = remove_pending_asks_for_conv(prev.pending_asks, conv_id)
+        if mode == "pre-invocation" and switched:
+            assert not nxt.pending_asks, "Previous conversation leaked pending asks"
+            rem_asks = {}
         if rem_asks or ext.has_statusline_confirm:
             assert "cmux_stop" not in kinds, f"I3 violated: emitted cmux_stop while Ruby active: {prev}, {mode}, {ext} -> {kinds}"
             assert "cmux_prompt_submit" not in kinds, f"I3 violated: emitted cmux_prompt_submit while Ruby active: {prev}, {mode}, {ext} -> {kinds}"
@@ -177,6 +189,29 @@ def assert_transition_invariants(
 
 
 class TestBridgeFSMExhaustive(unittest.TestCase):
+    def test_handoff_and_late_events(self):
+        prev = SurfaceState()
+        def apply(mode, conv, **extra):
+            nonlocal prev
+            res = step(prev, mode, {"conversationId": conv, **extra}, ExternalContext(now=NOW))
+            prev = SurfaceState.from_dict(res.state.to_dict(res.state_extra), NOW)
+            return res
+
+        apply("pre-invocation", "A")
+        apply("pre-ask", "child", parentConversationId="A", toolCall={"id": "qa"})
+        self.assertEqual((prev.phase, prev.conv_id), ("blocked", "A"))
+        apply("pre-invocation", "B")
+        self.assertEqual((prev.phase, prev.conv_id), ("working", "B"))
+        for mode in ("stop", "post-ask", "pre-ask", "notification", "session-end"):
+            self.assertFalse(apply(mode, "A", toolCall={"id": "qa"}).actions)
+            self.assertEqual((prev.phase, prev.conv_id), ("working", "B"))
+
+        apply("pre-ask", "B", toolCall={"id": "qb"})
+        apply("post-ask", "B", toolCall={"id": "qb"})
+        apply("stop", "B", fullyIdle=True)
+        self.assertFalse(apply("post-ask", "B", toolCall={"id": "qb"}).actions)
+        self.assertEqual(prev.phase, "idle")
+
     def test_exhaustive_bfs_all_reachable_states_and_invariants(self) -> None:
         initial = SurfaceState()
         visited = {canonical_key(initial)}

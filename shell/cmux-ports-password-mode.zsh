@@ -42,7 +42,8 @@ if [[ -n "${CMUX_WORKSPACE_ID:-}" && -n "${CMUX_SURFACE_ID:-}" \
   _cmux_dt_reclaim_dead_agy() {
     [[ -x "$_CMUX_DT_AGY_BRIDGE" && -f "$_CMUX_DT_AGY_STOP_FILE" ]] || return 0
     local _state=""
-    IFS= read -r _state < "$_CMUX_DT_AGY_STOP_FILE" 2>/dev/null || return 0
+    # json.dump writes no final newline. zsh returns 1 at EOF even with data.
+    IFS= read -r _state < "$_CMUX_DT_AGY_STOP_FILE" 2>/dev/null || [[ -n "$_state" ]] || return 0
     [[ "$_state" == *'"phase": "ended"'* || "$_state" == *'"phase":"ended"'* ]] && return 0
     local _j
     for _j in "${(@v)jobtexts}"; do

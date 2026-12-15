@@ -50,7 +50,7 @@ def is_subagent_payload(payload: dict[str, Any]) -> bool:
 
 def effective_conv_id(payload: dict[str, Any], prefer_root: bool = False) -> str:
     if prefer_root:
-        root = str(payload.get("rootConversationId") or "").strip()
+        root = str(payload.get("rootConversationId") or payload.get("parentConversationId") or "").strip()
         if root:
             return root
     return str(payload.get("conversationId") or payload.get("session_id") or "").strip()
@@ -259,7 +259,22 @@ def step(
     """
     now = ext.now
     subagent = is_subagent_payload(payload)
+    # Only a root start or invocation may take ownership of a reused surface.
+    # A delayed callback must not revive an ended session or clear a newer gate.
+    root = effective_conv_id(payload, prefer_root=True)
+    if mode in ("stop", "notification", "pre-ask", "post-ask") and (
+        not subagent or mode in ("pre-ask", "post-ask")
+    ):
+        if state.conv_id and root and root != state.conv_id:
+            return TransitionResult(state=state, actions=(), note="stale-root", persist=False)
+        if state.phase == "ended":
+            return TransitionResult(state=state, actions=(), note="after-end", persist=False)
+        if mode == "post-ask" and state.last_event == "Stop" and not state.pending_asks:
+            return TransitionResult(state=state, actions=(), note="answer-after-stop", persist=False)
+
     pending = prune_pending_asks(state.pending_asks, now)
+    if mode == "pre-invocation" and not subagent and root and state.conv_id and root != state.conv_id:
+        pending = {}
     prev_displayed = displayed_swarm_count(state.active_workers, state.swarm_active)
     workers = prune_active_workers(state.active_workers, now) if state.phase in ("working", "blocked") else {}
     swarm_active = state.swarm_active if state.phase in ("working", "blocked") else False
@@ -336,6 +351,9 @@ def step(
 
         new_pending = dict(pending)
         if tool_call_id:
+            ask = new_pending.get(tool_call_id)
+            if ask and own_conv and ask.get("convId") and own_conv != ask["convId"]:
+                return TransitionResult(state=state, actions=(), note="wrong-ask-owner", persist=False)
             new_pending.pop(tool_call_id, None)
         else:
             new_pending, _ = remove_pending_asks_for_conv(new_pending, own_conv or root_conv)

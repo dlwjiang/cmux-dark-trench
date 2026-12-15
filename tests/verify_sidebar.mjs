@@ -2,7 +2,7 @@ import fs from "node:fs";
 import vm from "node:vm";
 import assert from "node:assert/strict";
 
-const src = fs.readFileSync(new URL("../sidebars/flight-strips.js", import.meta.url), "utf8");
+const src = fs.readFileSync(process.argv[2] || new URL("../sidebars/flight-strips.js", import.meta.url), "utf8");
 
 function makeHarness(workspaces, selectedId = "w1", clockEpoch = 100000) {
   const calls = [];
@@ -312,6 +312,63 @@ function makeHarness(workspaces, selectedId = "w1", clockEpoch = 100000) {
   };
   const hDiffCli = makeHarness([wsDiffCli], "w0", 1125);
   assert.equal(hDiffCli.buildWorkspaceModel(wsDiffCli, 0, 1125).agentSurfaces[0].status, "work");
+}
+
+// Reorder the same records, without attaching correctness labels to arbitrary
+// combinations. The observable status and label must remain identical.
+{
+  const h = makeHarness([]);
+  const tab = { surfaceId: "one", title: "project", directory: "/src/repo" };
+  const model = (agents, tabs = [tab]) => h.buildWorkspaceModel({ id: "w1", tabs, agents }, 0, 1400);
+  const orders = [[0,1,2],[0,2,1],[1,0,2],[1,2,0],[2,0,1],[2,1,0]];
+  const kinds = ["codex", "claude", "custom-harness"];
+  const statuses = ["needs_input", "working", "idle"];
+  let unstable = 0, cases = 0;
+  for (const sameKind of [true, false]) {
+    for (let n = 0; n < 27; ++n) {
+      for (const t1 of [0, 4, 6, 90, 91, 181]) {
+        for (const t2 of [0, 5, 7, 100, 180, 200]) {
+          const agents = [0, 1, 2].map(i => ({
+            id: "id" + i, title: "job" + i, surfaceId: "one", kind: kinds[sameKind ? 0 : i],
+            status: statuses[Math.floor(n / (3 ** i)) % 3], lastActivityAt: 1000 + [0, t1, t2][i],
+          }));
+          const signatures = orders.map(order => {
+            const [row] = model(order.map(i => agents[i])).agentSurfaces;
+            return JSON.stringify([row.status, row.label, row.rightText]);
+          });
+          ++cases;
+          if (new Set(signatures).size > 1) ++unstable;
+        }
+      }
+    }
+  }
+  console.log("Order-sensitive triples", unstable, "of", cases);
+  const ask = { id: "a", kind: "codex", surfaceId: "one", status: "needs_input",
+    directory: tab.directory, lastActivityAt: 1000 };
+  const two = { ...tab, surfaceId: "two", title: "codex" };
+  const one = { ...tab, title: "codex" };
+  const orphan = { ...ask, surfaceId: "gone" };
+  const ambiguous = [[one, two], [two, one], [{ ...one, directory: "/other/repo" }]];
+  const misdirected = ambiguous.filter(tabs => {
+    const m = model([orphan], tabs);
+    return !m.hasBlocked || m.agentSurfaces[0].surfaceId !== "";
+  }).length;
+  console.log("Missing or misdirected approvals", misdirected, "of", ambiguous.length);
+  assert.equal(misdirected, 0);
+  assert.equal(unstable, 0);
+  assert.equal(model([ask, { ...ask, kind: "custom-harness", status: "ended", lastActivityAt: 1200 }]).hasBlocked, true);
+  assert.equal(model([ask], [{...tab, hasUnread: true, title: "zsh"}]).hasBlocked, true);
+  assert.equal(model([ask, { ...ask, status: "idle", lastActivityAt: 1200 }]).hasBlocked, false);
+  const contested = model([orphan, {...orphan, id: "b", surfaceId: "gone2"}], [one]);
+  assert.deepEqual(Array.from(contested.agentSurfaces, row => row.surfaceId), ["", ""]);
+  // Labels alone give no proof an uninstrumented program needs attention.
+  assert.equal(model([], [{ ...tab, title: "my-ai-harness" }]).shellSurfaces[0].status, "shell");
+  for (const kind of [...kinds, "antigravity", "gemini", "opencode", "pi", "amp", "kiro", "cursor"]) {
+    for (const [status, expected] of [["working", "work"], ["idle", "idle"], ["needs_input", "blocked"], ["paused", "unknown"]]) {
+      const m = model([{ ...ask, kind, status }]);
+      assert.equal(m.agentSurfaces[0].status, expected);
+    }
+  }
 }
 
 console.log("ALL SIDEBAR TESTS PASSED");

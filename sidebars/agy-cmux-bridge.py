@@ -40,6 +40,7 @@ LIB_DIR = os.path.join(SCRIPT_DIR, "lib")
 if LIB_DIR not in sys.path:
     sys.path.insert(0, LIB_DIR)
 
+from turn_identity import deliver  # noqa: E402
 from bridge_fsm import (  # noqa: E402
     PENDING_ASK_TTL_SECS,
     Action,
@@ -418,6 +419,16 @@ def run_cmux(
     extra_env: dict[str, str] | None = None,
     retries: int = 0,
 ) -> bool:
+    global _LAST_CMUX_ERR
+    _LAST_CMUX_ERR = "turn-cache"
+    return deliver(
+        args, stdin_obj, get_cache_dir(), safe_surface_key(os.environ.get("CMUX_SURFACE_ID", "")),
+        read_json_file, write_json_atomic,
+        lambda body: _send_cmux(args, body, extra_env, retries),
+    )
+
+
+def _send_cmux(args, stdin_obj, extra_env, retries) -> bool:
     global _LAST_CMUX_ERR
     _LAST_CMUX_ERR = ""
     cmux_bin = resolve_cmux_bin()
@@ -998,6 +1009,8 @@ def dispatch_event(mode: str, payload: dict) -> None:
     conv_for_checks = root_conv if mode in ("pre-ask", "post-ask") else own_conv
 
     dl = acquire_dispatch_lock(surface_id)
+    if dl is None:
+        return
     try:
         raw_prev = read_json_file(stop_state_path(surface_id))
         prev_state = SurfaceState.from_dict(raw_prev, now)

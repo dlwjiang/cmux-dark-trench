@@ -1058,6 +1058,19 @@ def _run_cmux(
     stdin_obj: dict | None = None,
     extra_env: dict[str, str] | None = None,
 ) -> bool:
+    # Import only in the worker. A standalone statusline can still render.
+    try:
+        from lib.turn_identity import deliver
+    except ModuleNotFoundError:
+        return _send_cmux(args, stdin_obj, extra_env)
+    return deliver(
+        args, stdin_obj, _cmux_cache_dir(), _safe_surface_key(os.environ.get("CMUX_SURFACE_ID", "")),
+        _read_json_file, _write_json_atomic,
+        lambda body: _send_cmux(args, body, extra_env),
+    )
+
+
+def _send_cmux(args, stdin_obj, extra_env) -> bool:
     cmux_bin = _resolve_cmux_bin()
     sock = _resolve_socket()
     if not cmux_bin or not sock:

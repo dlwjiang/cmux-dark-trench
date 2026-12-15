@@ -206,73 +206,64 @@ function isFallbackSession(a) {
   return false;
 }
 
-function pickBetterAgent(prev, cur) {
-  if (!prev) return cur;
-  const sameKind = canonicalAgentKind(prev) === canonicalAgentKind(cur);
-  if (sameKind) {
-    const prevFallback = isFallbackSession(prev);
-    const curFallback = isFallbackSession(cur);
-    // A real named session (UUID) always supersedes a cmux empty-stdin fallback
-    // ghost (`fallback-*` or surface-ID keyed) on the same surface & CLI kind.
-    if (prevFallback !== curFallback) {
-      return prevFallback ? cur : prev;
+// Compare a whole surface at once. Pairwise recency overrides can form a
+// cycle (approval beats idle, idle beats work, work beats approval).
+function agentOrder(a, b) {
+  const delta = agentRank(b) - agentRank(a) || agentTimestamp(b) - agentTimestamp(a);
+  if (delta) return delta;
+  const key = (x) => JSON.stringify([canonicalAgentKind(x), agentSessionKey(x),
+    x.id, x.surfaceId, x.panelId, x.title, x.name, x.directory, x.sinceEpoch, x.status, x.children]);
+  const ak = key(a), bk = key(b);
+  return ak < bk ? -1 : ak > bk ? 1 : 0;
+}
+
+function chooseAgent(records) {
+  if (records.length <= 1) return records[0] || null;
+  const named = new Set(records.filter(a => !isFallbackSession(a)).map(canonicalAgentKind));
+  const live = records.filter(a => !isFallbackSession(a) || !named.has(canonicalAgentKind(a)));
+  // A more recent state of the same session supersedes its old observation.
+  // Keep an approval in a near-tie, since timestamps may have second precision.
+  const latest = new Map();
+  for (const a of live) {
+    const key = scopedSessionKey(a, agentSessionKey(a));
+    if (key) latest.set(key, Math.max(latest.get(key) || 0, agentTimestamp(a)));
+  }
+  const current = live.filter(a => {
+    const ts = agentTimestamp(a);
+    const key = scopedSessionKey(a, agentSessionKey(a));
+    const grace = a.status === "needs_input" ? AGENT_RECENCY_TIE_SECS : 0;
+    return !ts || !key || latest.get(key) <= ts + grace;
+  }).sort(agentOrder);
+  // Only the newest idle record of each kind can invalidate a working record.
+  const idle = new Map();
+  for (const a of current) {
+    if (a.status === "idle") {
+      const kind = canonicalAgentKind(a);
+      idle.set(kind, Math.max(idle.get(kind) || 0, agentTimestamp(a)));
     }
   }
-  const pr = agentRank(prev);
-  const cr = agentRank(cur);
-  const prevTs = agentTimestamp(prev);
-  const curTs = agentTimestamp(cur);
-  const prevActive = prev.status === "working" || prev.status === "needs_input";
-  const curActive = cur.status === "working" || cur.status === "needs_input";
-
-  if (prevTs > 0 && curTs > 0) {
-    // Two competing active records:
-    if (prevActive && curActive) {
-      if (prev.status !== cur.status) {
-        const needsRec = prev.status === "needs_input" ? prev : cur;
-        const workRec = prev.status === "needs_input" ? cur : prev;
-        const needsTs = prev.status === "needs_input" ? prevTs : curTs;
-        const workTs = prev.status === "needs_input" ? curTs : prevTs;
-        const prevSk = agentSessionKey(prev);
-        const curSk = agentSessionKey(cur);
-        const sameSession = Boolean(prevSk && curSk && prevSk === curSk);
-        // Never let a sibling subagent's `working` record (same CLI, different
-        // session) erase another session's live `needs_input` gate. Only allow
-        // `working` to beat `needs_input` when the *same* session moved on
-        // (>5s newer) or when a *different* CLI took over the pane (>90s newer).
-        if (sameSession && workTs > needsTs + AGENT_RECENCY_TIE_SECS) {
-          return workRec;
-        }
-        if (!sameKind && workTs > needsTs + AGENT_DIFF_KIND_IDLE_OVERRIDE_SECS) {
-          return workRec;
-        }
-        return needsRec;
-      }
-      if (Math.abs(curTs - prevTs) > AGENT_RECENCY_TIE_SECS) {
-        return curTs > prevTs ? cur : prev;
-      }
+  const work = current.filter(a => {
+    if (a.status !== "working") return false;
+    const ts = agentTimestamp(a);
+    if (!ts) return true;
+    for (const [kind, last] of idle) {
+      const grace = kind === canonicalAgentKind(a)
+        ? AGENT_SAME_KIND_IDLE_OVERRIDE_SECS : AGENT_DIFF_KIND_IDLE_OVERRIDE_SECS;
+      if (last > ts + grace) return false;
     }
-    // Active vs idle: never let an idle record (e.g. a finishing subagent) hide
-    // a live `needs_input` gate; only let a substantially newer idle record beat
-    // a stale `working` ghost (90s across CLIs, 180s within the same CLI).
-    if (prevActive !== curActive) {
-      const activeRec = prevActive ? prev : cur;
-      const idleRec = prevActive ? cur : prev;
-      if (activeRec.status === "needs_input") {
-        return activeRec;
-      }
-      const overrideWindow = sameKind ? AGENT_SAME_KIND_IDLE_OVERRIDE_SECS : AGENT_DIFF_KIND_IDLE_OVERRIDE_SECS;
-      const activeTs = prevActive ? prevTs : curTs;
-      const idleTs = prevActive ? curTs : prevTs;
-      if (idleTs > activeTs + overrideWindow) {
-        return idleRec;
-      }
-      return activeRec;
-    }
-  }
+    return true;
+  });
+  // Only a still-live replacement CLI can displace a different CLI's question.
+  const gate = current.find(a => a.status === "needs_input" && !work.some(b =>
+    canonicalAgentKind(a) !== canonicalAgentKind(b) && agentTimestamp(a) > 0 &&
+    agentTimestamp(b) > agentTimestamp(a) + AGENT_DIFF_KIND_IDLE_OVERRIDE_SECS
+  ));
+  return gate || work[0] || current.find(a => a.status === "idle") || current[0];
+}
 
-  if (cr !== pr) return cr > pr ? cur : prev;
-  return curTs >= prevTs ? cur : prev;
+function scopedSessionKey(a, raw) {
+  const id = normId(raw);
+  return id && JSON.stringify([canonicalAgentKind(a), id]);
 }
 
 function parseSwarmTitle(rawTitle) {
@@ -592,13 +583,13 @@ function buildWorkspaceModel(w, index, now) {
   const selected = isSelected(w);
 
   // Step 1: Suppress sessions explicitly marked "ended", then deduplicate live
-  // agents by normalized surfaceId; ignore stale zombie "working" hook records.
+  // agents after alias resolution. Ignore stale zombie "working" hook records.
   const endedTsBySession = new Map();
   for (const a of rawAgents) {
     if (!a || a.status !== "ended") continue;
     const ts = agentTimestamp(a);
     for (const rawKey of [a.sessionId, a.id]) {
-      const sk = normId(rawKey);
+      const sk = scopedSessionKey(a, rawKey);
       if (sk) {
         const prevTs = endedTsBySession.get(sk);
         if (prevTs === undefined || ts >= prevTs) endedTsBySession.set(sk, ts);
@@ -606,14 +597,13 @@ function buildWorkspaceModel(w, index, now) {
     }
   }
 
-  const liveBySurface = new Map();
-  const liveNoSurface = [];
+  const liveAgents = [];
   for (const a of rawAgents) {
     if (!a || a.status === "ended" || isStaleWorkingAgent(a, now)) continue;
     const ts = agentTimestamp(a);
     let supersededByEnd = false;
     for (const rawKey of [a.sessionId, a.id]) {
-      const sk = normId(rawKey);
+      const sk = scopedSessionKey(a, rawKey);
       if (sk && endedTsBySession.has(sk)) {
         const endTs = endedTsBySession.get(sk);
         if (endTs > 0 && (ts === 0 || endTs > ts || (a.status === "idle" && endTs >= ts))) {
@@ -633,14 +623,8 @@ function buildWorkspaceModel(w, index, now) {
         ? { ...a, status: "idle" }
         : a;
 
-    const key = normId(effectiveAgent.surfaceId);
-    if (key) {
-      liveBySurface.set(key, pickBetterAgent(liveBySurface.get(key), effectiveAgent));
-    } else {
-      liveNoSurface.push(effectiveAgent);
-    }
+    liveAgents.push(effectiveAgent);
   }
-  const liveAgents = [...liveBySurface.values(), ...liveNoSurface];
 
   // Step 2: Index open tabs by every possible surface/panel/tab ID (case-insensitive).
   const tabByKey = new Map();
@@ -652,52 +636,50 @@ function buildWorkspaceModel(w, index, now) {
   });
 
   // Pass 1: Direct normalized ID match (a.surfaceId / a.panelId -> t.surfaceId / t.panelId / t.id).
-  const matchedAgentByTab = new Array(tabs.length).fill(null);
-  const matchedByHeuristic = new Array(tabs.length).fill(false);
-  const unmatchedAgents = [];
+  const byTab = tabs.map(() => []);
+  const unmatched = new Map();
 
   for (const a of liveAgents) {
     const tabIdx = tabByKey.has(normId(a.surfaceId))
       ? tabByKey.get(normId(a.surfaceId))
       : (tabByKey.has(normId(a.panelId)) ? tabByKey.get(normId(a.panelId)) : undefined);
     if (tabIdx !== undefined) {
-      matchedAgentByTab[tabIdx] = pickBetterAgent(matchedAgentByTab[tabIdx], a);
+      byTab[tabIdx].push(a);
     } else {
-      unmatchedAgents.push(a);
+      const key = normId(a.surfaceId || a.panelId) || a;
+      if (!unmatched.has(key)) unmatched.set(key, []);
+      unmatched.get(key).push(a);
     }
   }
 
-  // Pass 2: Fallback 1-to-1 pairing by CLI name + canonical full directory (then leaf) if IDs differ.
-  unmatchedAgents.sort((a, b) => (agentRank(b) - agentRank(a)) || (agentTimestamp(b) - agentTimestamp(a)));
-  const orphanActiveAgents = [];
+  const matchedAgentByTab = byTab.map(chooseAgent);
 
-  for (const a of unmatchedAgents) {
-    const aFullDir = normDir(a.directory);
-    const aDirLeaf = dirTail(a.directory);
-    let bestIdx = -1;
-    let bestScore = 0;
-    for (let i = 0; i < tabs.length; i += 1) {
-      if (matchedAgentByTab[i]) continue;
-      if (!tabMatchesAgentCli(tabs[i], a)) continue;
-      let score = 1;
-      if (aFullDir && normDir(tabs[i].directory) === aFullDir) {
-        score = 3;
-      } else if (aDirLeaf && dirTail(tabs[i].directory) === aDirLeaf) {
-        score = 2;
+  // Pair a missing ID only when both sides have a unique full-path match.
+  // Never guess between duplicate panes or use a basename as an identity.
+  const orphanActiveAgents = [];
+  const candidates = new Map();
+  const claims = new Map();
+  for (const records of unmatched.values()) {
+    const a = chooseAgent(records);
+    const dir = normDir(a.directory);
+    const matches = [];
+    if (dir) tabs.forEach((tab, i) => {
+      if (!matchedAgentByTab[i] && normDir(tab.directory) === dir && tabMatchesAgentCli(tab, a)) {
+        matches.push(i);
       }
-      if (score > bestScore) {
-        bestScore = score;
-        bestIdx = i;
-        if (score === 3) break;
-      }
-    }
-    if (bestIdx !== -1) {
-      matchedAgentByTab[bestIdx] = a;
-      matchedByHeuristic[bestIdx] = true;
-    } else if (tabs.length === 0 || a.status === "needs_input" || a.status === "working") {
+    });
+    const idx = matches.length === 1 ? matches[0] : -1;
+    candidates.set(a, idx);
+    claims.set(idx, (claims.get(idx) || 0) + 1);
+  }
+  for (const [a, idx] of candidates) {
+    if (idx >= 0 && claims.get(idx) === 1) {
+      matchedAgentByTab[idx] = a;
+    } else if (!tabs.length || a.status === "needs_input" || a.status === "working") {
       orphanActiveAgents.push(a);
     }
   }
+  orphanActiveAgents.sort(agentOrder);
 
   // Pass 3: Demote ghost agent records on panes whose title has returned to a
   // bare shell (e.g. Ctrl-C / crashed CLI without SessionEnd) OR on non-unread
@@ -710,6 +692,7 @@ function buildWorkspaceModel(w, index, now) {
     if (!a) continue;
     const ts = agentTimestamp(a);
     if (a.status === "working" || a.status === "needs_input") {
+      if (a.status === "needs_input" && tabs[i]?.hasUnread) continue;
       if (isBareShellProcessTitle(tabs[i]) && now > 0 && ts > 0 && (now - ts) > STALE_SHELL_AGENT_SECS) {
         matchedAgentByTab[i] = null;
       }
@@ -736,11 +719,11 @@ function buildWorkspaceModel(w, index, now) {
   tabs.forEach((t, i) => {
     const a = matchedAgentByTab[i];
     const shortDir = shortenPath(t?.directory || a?.directory || w.directory);
-    pairedEntries.push({ tab: t, agent: a, idx: i, preferAgentFocus: matchedByHeuristic[i], shortDir, isAgent: !!a });
+    pairedEntries.push({ tab: t, agent: a, idx: i, shortDir, isAgent: !!a });
   });
   orphanActiveAgents.forEach((a, i) => {
     const shortDir = shortenPath(a?.directory || w.directory);
-    pairedEntries.push({ tab: null, agent: a, idx: tabs.length + i, preferAgentFocus: true, shortDir, isAgent: true });
+    pairedEntries.push({ tab: null, agent: a, idx: tabs.length + i, shortDir, isAgent: true });
   });
 
   const headerRoot = computeDominantRoot(pairedEntries);
@@ -839,9 +822,9 @@ function buildWorkspaceModel(w, index, now) {
     }
 
     const focusTarget = (tab && (tab.surfaceId || tab.panelId || tab.id))
-      || (agent && (agent.surfaceId || agent.panelId))
       || "";
 
+    if (agent && !tab && tabs.length) rightText += " · unlinked";
     allSurfaces.push({
       key: w.id + "::" + rowId,
       wsId: w.id,
