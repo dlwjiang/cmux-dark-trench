@@ -187,23 +187,67 @@ function isPlainShellTitle(tab) {
   return raw.startsWith("~/") || raw.startsWith("/") || raw.startsWith("…/") || raw.startsWith(".../");
 }
 
+// Integrations whose real sessions always carry a durable session ID (UUID).
+// Synthetic fallback records (e.g. from truncated/timed-out hook stdin) cannot
+// independently establish live working/idle state for these CLIs.
+const REQUIRES_NAMED_SESSION = new Set(["codex", "antigravity"]);
+
 function agentSessionKey(a) {
   return normId(a?.sessionId || a?.id);
 }
 
-function isFallbackSession(a) {
-  const surf = normId(a?.surfaceId);
-  for (const rawKey of [a?.sessionId, a?.id]) {
-    const sk = normId(rawKey);
-    if (!sk) continue;
-    if (sk.startsWith("fallback-") || sk.includes("/fallback-") || sk.includes(":fallback-")) {
-      return true;
-    }
-    if (surf && (sk === surf || sk.endsWith("/" + surf) || sk.endsWith(":" + surf))) {
-      return true;
+function collectLocationAliases(a, locationAliases) {
+  const aliases = new Set(locationAliases || []);
+  for (const loc of [a?.surfaceId, a?.panelId]) {
+    const norm = normId(loc);
+    if (norm) aliases.add(norm);
+  }
+  return aliases;
+}
+
+function isSyntheticKey(sk, aliases) {
+  if (!sk) return false;
+  if (sk.startsWith("fallback-") || sk.includes("/fallback-") || sk.includes(":fallback-")) {
+    return true;
+  }
+  if (aliases) {
+    for (const loc of aliases) {
+      if (loc && (sk === loc || sk.endsWith("/" + loc) || sk.endsWith(":" + loc))) {
+        return true;
+      }
     }
   }
   return false;
+}
+
+// Classify a record's session identity as "named", "synthetic", or "unknown".
+// Prefer an explicit sessionId over the registry row id so a genuine sessionId
+// paired with a surface-keyed row id is never misclassified as synthetic.
+function classifySessionIdentity(a, locationAliases) {
+  const aliases = collectLocationAliases(a, locationAliases);
+  const sid = normId(a?.sessionId);
+  if (sid) {
+    return isSyntheticKey(sid, aliases) ? "synthetic" : "named";
+  }
+  const rid = normId(a?.id);
+  if (rid) {
+    return isSyntheticKey(rid, aliases) ? "synthetic" : "named";
+  }
+  return "unknown";
+}
+
+function sessionLookupKeys(a, locationAliases) {
+  const sid = normId(a?.sessionId);
+  const rid = normId(a?.id);
+  if (sid && rid && rid !== sid) {
+    const aliases = collectLocationAliases(a, locationAliases);
+    if (!isSyntheticKey(sid, aliases) && isSyntheticKey(rid, aliases)) {
+      return [sid];
+    }
+    return [sid, rid];
+  }
+  const key = sid || rid;
+  return key ? [key] : [];
 }
 
 // Compare a whole surface at once. Pairwise recency overrides can form a
@@ -217,23 +261,53 @@ function agentOrder(a, b) {
   return ak < bk ? -1 : ak > bk ? 1 : 0;
 }
 
-function chooseAgent(records) {
-  if (records.length <= 1) return records[0] || null;
-  const named = new Set(records.filter(a => !isFallbackSession(a)).map(canonicalAgentKind));
-  const live = records.filter(a => !isFallbackSession(a) || !named.has(canonicalAgentKind(a)));
-  // A more recent state of the same session supersedes its old observation.
-  // Keep an approval in a near-tie, since timestamps may have second precision.
+// Pure session-resolution stage for a single surface/location:
+//   1. Reconcile multiple observations of the same session first (a newer
+//      observation of a session supersedes its own older observation, keeping
+//      an approval only within AGENT_RECENCY_TIE_SECS).
+//   2. Apply fallback authority policy:
+//      - Named and unknown-identity sessions remain eligible.
+//      - Unresolved `needs_input` approvals are preserved defensively.
+//      - Synthetic records for REQUIRES_NAMED_SESSION CLIs are excluded.
+//      - Synthetic records for other CLIs yield when a live named session of
+//        the same kind exists on the surface.
+function resolveSessionCandidates(records, locationAliases) {
+  if (!records || !records.length) return [];
   const latest = new Map();
-  for (const a of live) {
+  for (const a of records) {
     const key = scopedSessionKey(a, agentSessionKey(a));
     if (key) latest.set(key, Math.max(latest.get(key) || 0, agentTimestamp(a)));
   }
-  const current = live.filter(a => {
+  const reconciled = records.filter((a) => {
     const ts = agentTimestamp(a);
     const key = scopedSessionKey(a, agentSessionKey(a));
     const grace = a.status === "needs_input" ? AGENT_RECENCY_TIE_SECS : 0;
     return !ts || !key || latest.get(key) <= ts + grace;
-  }).sort(agentOrder);
+  });
+
+  const identities = new Map();
+  const namedKinds = new Set();
+  for (const a of reconciled) {
+    const idKind = classifySessionIdentity(a, locationAliases);
+    identities.set(a, idKind);
+    if (idKind === "named") {
+      namedKinds.add(canonicalAgentKind(a));
+    }
+  }
+
+  return reconciled.filter((a) => {
+    if (identities.get(a) !== "synthetic") return true;
+    if (a.status === "needs_input") return true;
+    const kind = canonicalAgentKind(a);
+    if (REQUIRES_NAMED_SESSION.has(kind)) return false;
+    return !namedKinds.has(kind);
+  });
+}
+
+function chooseAgent(records, locationAliases) {
+  const eligible = resolveSessionCandidates(records, locationAliases);
+  if (eligible.length <= 1) return eligible[0] || null;
+  const current = eligible.slice().sort(agentOrder);
   // Only the newest idle record of each kind can invalidate a working record.
   const idle = new Map();
   for (const a of current) {
@@ -594,13 +668,39 @@ function buildWorkspaceModel(w, index, now) {
   const unread = num(w.unread) || 0;
   const selected = isSelected(w);
 
-  // Step 1: Suppress sessions explicitly marked "ended", then deduplicate live
-  // agents after alias resolution. Ignore stale zombie "working" hook records.
+  // Step 1: Index open tabs by every possible surface/panel/tab ID (case-insensitive)
+  // so both pairing and synthetic-identity classification share the exact tab aliases.
+  const tabByKey = new Map();
+  const tabAliases = tabs.map((t, i) => {
+    const aliases = new Set();
+    for (const rawKey of [t?.surfaceId, t?.panelId, t?.id]) {
+      const k = normId(rawKey);
+      if (k) {
+        aliases.add(k);
+        if (!tabByKey.has(k)) tabByKey.set(k, i);
+      }
+    }
+    return aliases;
+  });
+
+  function resolveTabIndex(a) {
+    const s = normId(a?.surfaceId);
+    if (s && tabByKey.has(s)) return tabByKey.get(s);
+    const p = normId(a?.panelId);
+    if (p && tabByKey.has(p)) return tabByKey.get(p);
+    return undefined;
+  }
+
+  // Step 2: Suppress sessions explicitly marked "ended", and ignore stale zombie
+  // "working" hook records. Session reconciliation and fallback authority policy
+  // run next per surface/location in resolveSessionCandidates().
   const endedTsBySession = new Map();
   for (const a of rawAgents) {
     if (!a || a.status !== "ended") continue;
     const ts = agentTimestamp(a);
-    for (const rawKey of [a.sessionId, a.id]) {
+    const tabIdx = resolveTabIndex(a);
+    const aliases = tabIdx !== undefined ? tabAliases[tabIdx] : null;
+    for (const rawKey of sessionLookupKeys(a, aliases)) {
       const sk = scopedSessionKey(a, rawKey);
       if (sk) {
         const prevTs = endedTsBySession.get(sk);
@@ -613,8 +713,10 @@ function buildWorkspaceModel(w, index, now) {
   for (const a of rawAgents) {
     if (!a || a.status === "ended" || isStaleWorkingAgent(a, now)) continue;
     const ts = agentTimestamp(a);
+    const tabIdx = resolveTabIndex(a);
+    const aliases = tabIdx !== undefined ? tabAliases[tabIdx] : null;
     let supersededByEnd = false;
-    for (const rawKey of [a.sessionId, a.id]) {
+    for (const rawKey of sessionLookupKeys(a, aliases)) {
       const sk = scopedSessionKey(a, rawKey);
       if (sk && endedTsBySession.has(sk)) {
         const endTs = endedTsBySession.get(sk);
@@ -625,36 +727,15 @@ function buildWorkspaceModel(w, index, now) {
       }
     }
     if (supersededByEnd) continue;
-
-    // Antigravity (`agy`) always supplies a UUID conversationId; cmux only creates
-    // `fallback-*` / surface-ID-keyed working sessions when its built-in hook times
-    // out after draining stdin and retries with empty stdin. Demote such phantom
-    // working records to `idle` so they never stick a finished pane on `running`.
-    const effectiveAgent =
-      a.status === "working" && canonicalAgentKind(a) === "antigravity" && isFallbackSession(a)
-        ? { ...a, status: "idle" }
-        : a;
-
-    liveAgents.push(effectiveAgent);
+    liveAgents.push(a);
   }
-
-  // Step 2: Index open tabs by every possible surface/panel/tab ID (case-insensitive).
-  const tabByKey = new Map();
-  tabs.forEach((t, i) => {
-    for (const rawKey of [t?.surfaceId, t?.panelId, t?.id]) {
-      const k = normId(rawKey);
-      if (k && !tabByKey.has(k)) tabByKey.set(k, i);
-    }
-  });
 
   // Pass 1: Direct normalized ID match (a.surfaceId / a.panelId -> t.surfaceId / t.panelId / t.id).
   const byTab = tabs.map(() => []);
   const unmatched = new Map();
 
   for (const a of liveAgents) {
-    const tabIdx = tabByKey.has(normId(a.surfaceId))
-      ? tabByKey.get(normId(a.surfaceId))
-      : (tabByKey.has(normId(a.panelId)) ? tabByKey.get(normId(a.panelId)) : undefined);
+    const tabIdx = resolveTabIndex(a);
     if (tabIdx !== undefined) {
       byTab[tabIdx].push(a);
     } else {
@@ -664,7 +745,7 @@ function buildWorkspaceModel(w, index, now) {
     }
   }
 
-  const matchedAgentByTab = byTab.map(chooseAgent);
+  const matchedAgentByTab = byTab.map((records, i) => chooseAgent(records, tabAliases[i]));
 
   // Pair a missing ID only when both sides have a unique full-path match.
   // Never guess between duplicate panes or use a basename as an identity.
@@ -673,6 +754,7 @@ function buildWorkspaceModel(w, index, now) {
   const claims = new Map();
   for (const records of unmatched.values()) {
     const a = chooseAgent(records);
+    if (!a) continue;
     const dir = normDir(a.directory);
     const matches = [];
     if (dir) tabs.forEach((tab, i) => {

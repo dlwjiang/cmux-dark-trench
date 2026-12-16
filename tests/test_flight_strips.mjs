@@ -355,18 +355,19 @@ for (const wUnread of UNREAD_COUNTS) {
 console.log(`PASS flight-strips.js invariants: ${casesChecked} exhaustive workspace configurations + 3 regression scenarios verified.`);
 
 // ---------------------------------------------------------------------------
-// 4. Phantom `fallback-*` / surface-ID ghost regressions
+// 4. Synthetic `fallback-*` / surface-ID authority regressions & invariants
 // ---------------------------------------------------------------------------
 {
   // 4a. Theory A Marketing: surface with ONLY an antigravity `fallback-*` working ghost
-  //     (from cmux built-in hook empty-stdin retry) MUST demote to `idle` (`ready`), not `work`.
+  //     (from cmux built-in hook empty-stdin retry) MUST NOT fabricate an agent row
+  //     (`running`, `ready`, or unread `done`). It drops to plain shell.
   const mOnlyGhost = buildWorkspaceModel(
     {
       id: "ws-tam",
       title: "Theory A Marketing",
       directory: "/Users/me/Documents/GitHub/TheoryAProduction",
       selected: false,
-      unread: 0,
+      unread: 1,
       tabs: [
         { surfaceId: "E73FCB47-5359-4AA5-A331-87B3EC8B8C6B", title: "we previously had some posts on...", directory: "/Users/me/Documents/GitHub/TheoryAProduction", focused: false, hasUnread: false },
       ],
@@ -385,9 +386,9 @@ console.log(`PASS flight-strips.js invariants: ${casesChecked} exhaustive worksp
     0,
     NOW
   );
-  assert.equal(mOnlyGhost.agentSurfaces.length, 1);
-  assert.equal(mOnlyGhost.agentSurfaces[0].status, "idle", "Antigravity fallback-* working ghost must demote to idle");
-  assert.equal(mOnlyGhost.agentSurfaces[0].rightText, "ready · 1h");
+  assert.equal(mOnlyGhost.agentSurfaces.length, 0, "Antigravity synthetic-only fallback-* must not fabricate an agent row");
+  assert.equal(mOnlyGhost.shellSurfaces.length, 1);
+  assert.equal(mOnlyGhost.shellSurfaces[0].status, "shell");
 
   // 4b. Real UUID antigravity session (idle 11s later) + fallback-* working ghost on same surface:
   //     real idle session immediately wins with zero 180s stall.
@@ -446,32 +447,155 @@ console.log(`PASS flight-strips.js invariants: ${casesChecked} exhaustive worksp
   );
   assert.equal(mRealWorking.agentSurfaces[0].status, "work", "Real working session must beat fallback-* idle ghost");
 
-  // 4d. Non-Antigravity CLI (e.g. codex) alone with fallback-* stays working (no false demotion),
-  //     but real same-kind named session still supersedes it.
-  const mCodexFallback = buildWorkspaceModel(
+  // 4d. Non-REQUIRES_NAMED_SESSION CLI (e.g. claude):
+  //     - standalone fallback-* stays working
+  //     - live same-kind named session supersedes fallback-*
+  //     - an unrelated ended named session MUST NOT cross-suppress an active fallback-* session
+  const mOtherCliFallback = buildWorkspaceModel(
     {
-      id: "ws-codex",
-      title: "Codex",
+      id: "ws-other-cli",
+      title: "Other CLI",
       directory: "/repo",
       selected: false,
       unread: 0,
       tabs: [
-        { surfaceId: "s-c1", title: "codex", directory: "/repo", focused: false, hasUnread: false },
-        { surfaceId: "s-c2", title: "codex", directory: "/repo", focused: false, hasUnread: false },
+        { surfaceId: "s-c1", title: "claude", directory: "/repo", focused: false, hasUnread: false },
+        { surfaceId: "s-c2", title: "claude", directory: "/repo", focused: false, hasUnread: false },
+        { surfaceId: "s-c3", title: "claude", directory: "/repo", focused: false, hasUnread: false },
       ],
       agents: [
-        { id: "fallback-c1", sessionId: "fallback-c1", kind: "codex", surfaceId: "s-c1", status: "working", lastActivityAt: NOW - 10 },
-        { id: "fallback-c2", sessionId: "fallback-c2", kind: "codex", surfaceId: "s-c2", status: "working", lastActivityAt: NOW - 10 },
-        { id: "01a23117-87c4-7223-b193-a12115549701", sessionId: "01a23117-87c4-7223-b193-a12115549701", kind: "codex", surfaceId: "s-c2", status: "idle", lastActivityAt: NOW - 5 },
+        { id: "fallback-c1", sessionId: "fallback-c1", kind: "claude", surfaceId: "s-c1", status: "working", lastActivityAt: NOW - 10 },
+        { id: "fallback-c2", sessionId: "fallback-c2", kind: "claude", surfaceId: "s-c2", status: "working", lastActivityAt: NOW - 10 },
+        { id: "01a23117-87c4-7223-b193-a12115549701", sessionId: "01a23117-87c4-7223-b193-a12115549701", kind: "claude", surfaceId: "s-c2", status: "idle", lastActivityAt: NOW - 5 },
+        // Active fallback-backed claude at t=NOW-10 while an unrelated named claude ended at t=NOW-9
+        { id: "fallback-c3", sessionId: "fallback-c3", kind: "claude", surfaceId: "s-c3", status: "working", lastActivityAt: NOW - 10 },
+        { id: "01a23117-87c4-7223-b193-a12115549799", sessionId: "01a23117-87c4-7223-b193-a12115549799", kind: "claude", surfaceId: "s-c3", status: "ended", lastActivityAt: NOW - 9 },
       ],
     },
     0,
     NOW
   );
-  const byId = new Map(mCodexFallback.agentSurfaces.map((r) => [r.surfaceId, r]));
-  assert.equal(byId.get("s-c1").status, "work");
-  assert.equal(byId.get("s-c2").status, "idle");
-  console.log("PASS fallback-* phantom ghost regressions (4 cases)");
+  const byId = new Map(mOtherCliFallback.agentSurfaces.map((r) => [r.surfaceId, r]));
+  assert.equal(byId.get("s-c1")?.status, "work");
+  assert.equal(byId.get("s-c2")?.status, "idle");
+  assert.equal(byId.get("s-c3")?.status, "work", "Unrelated ended named claude session must not suppress active fallback-backed claude");
+  assert.equal(mOtherCliFallback.shellSurfaces.length, 0);
+
+  // 4e. Exact Pixel world Codex exit bug + authority edge cases:
+  const mCodexExited = buildWorkspaceModel(
+    {
+      id: "ws-pixel-world",
+      title: "Pixel world",
+      directory: "/Users/me/Documents/GitHub/MatchCutTestAstra",
+      selected: false,
+      unread: 0,
+      tabs: [
+        // Live Codex pane with real UUID + phantom fallback-*
+        { surfaceId: "s-live", title: "Explain how to run it | MatchCutTestAstra", directory: "/Users/me/Documents/GitHub/MatchCutTestAstra", focused: false, hasUnread: false },
+        // Exited Codex pane (shell path title + stale latestPrompt + lingering fallback-*)
+        { surfaceId: "s-exited", title: "…/Documents/GitHub/Portfolio", latestPrompt: "hmm this is way too photolr...", directory: "/Users/me/Documents/GitHub/Portfolio", focused: false, hasUnread: false },
+        // Exited Codex pane with custom/renamed title and very recent fallback-* (3s ago)
+        { surfaceId: "s-exited-recent", title: "My notes", directory: "/Users/me/Documents/GitHub/Portfolio", focused: false, hasUnread: false },
+        // Defensive: Codex fallback-* with needs_input still surfaces blocked even alongside an idle named session
+        { surfaceId: "s-codex-gate", title: "codex", directory: "/Users/me/Documents/GitHub/MatchCutTestAstra", focused: false, hasUnread: false },
+        // Same synthetic session resolved its own needs_input (needs_input @ -20, working @ -10):
+        // must NOT resurrect the stale needs_input after filtering out synthetic working.
+        { surfaceId: "s-resolved-gate", title: "My notes", directory: "/Users/me/Documents/GitHub/Portfolio", focused: false, hasUnread: false },
+        // Genuine sessionId paired with a surface-keyed registry row id (`codex:s-named-row`)
+        // must still classify as named and stay live (even if another session with that row id ended).
+        { surfaceId: "s-named-row", title: "codex", directory: "/Users/me/Documents/GitHub/MatchCutTestAstra", focused: false, hasUnread: false },
+        // Panel-only fallback (`panelId` without `surfaceId`, keyed by panelId)
+        { panelId: "p-only", title: "zsh", directory: "/Users/me/Documents/GitHub/Portfolio", focused: false, hasUnread: false },
+        // Tab alias fallback (record matched via surfaceId, synthetic key uses tab's panelId)
+        { surfaceId: "s-alias", panelId: "p-alias", title: "zsh", directory: "/Users/me/Documents/GitHub/Portfolio", focused: false, hasUnread: false },
+      ],
+      agents: [
+        { id: "fallback-2906d3d392d80bfd", sessionId: "fallback-2906d3d392d80bfd", kind: "codex", surfaceId: "s-live", status: "working", sinceEpoch: NOW - 7 * 3600, lastActivityAt: NOW - 300 },
+        { id: "01a27c78-268d-75d2-883c-f01094da59c6", sessionId: "01a27c78-268d-75d2-883c-f01094da59c6", kind: "codex", surfaceId: "s-live", status: "idle", lastActivityAt: NOW - 15 },
+        { id: "fallback-e2133f34c6b3afb7", sessionId: "fallback-e2133f34c6b3afb7", kind: "codex", surfaceId: "s-exited", status: "working", sinceEpoch: NOW - 3 * 3600 - 1800, lastActivityAt: NOW - 16 * 60 },
+        { id: "fallback-recent", sessionId: "fallback-recent", kind: "codex", surfaceId: "s-exited-recent", status: "working", sinceEpoch: NOW - 120, lastActivityAt: NOW - 3 },
+        // Named idle @ NOW-12 + synthetic needs_input @ NOW-10 -> must preserve blocked approval
+        { id: "01a27c78-0000-7000-8000-000000000001", sessionId: "01a27c78-0000-7000-8000-000000000001", kind: "codex", surfaceId: "s-codex-gate", status: "idle", lastActivityAt: NOW - 12 },
+        { id: "fallback-gate", sessionId: "fallback-gate", kind: "codex", surfaceId: "s-codex-gate", status: "needs_input", lastActivityAt: NOW - 10 },
+        // Same synthetic session: stale needs_input @ NOW-20 superseded by working @ NOW-10 -> drops cleanly to shell
+        { id: "fallback-res", sessionId: "fallback-res", kind: "codex", surfaceId: "s-resolved-gate", status: "needs_input", lastActivityAt: NOW - 20 },
+        { id: "fallback-res", sessionId: "fallback-res", kind: "codex", surfaceId: "s-resolved-gate", status: "working", lastActivityAt: NOW - 10 },
+        // Genuine sessionId + surface-keyed row id, plus an older ended session sharing the same row id
+        { id: "codex:s-named-row", sessionId: "01a27c78-0000-7000-8000-000000000002", kind: "codex", surfaceId: "s-named-row", status: "ended", lastActivityAt: NOW - 2 },
+        { id: "codex:s-named-row", sessionId: "01a27c78-0000-7000-8000-000000000003", kind: "codex", surfaceId: "s-named-row", status: "working", sinceEpoch: NOW - 30, lastActivityAt: NOW - 5 },
+        // Panel-only fallback
+        { id: "codex:p-only", sessionId: "codex:p-only", kind: "codex", panelId: "p-only", status: "working", lastActivityAt: NOW - 5 },
+        // Tab-alias fallback (surfaceId matched, key is panelId)
+        { id: "codex:p-alias", kind: "codex", surfaceId: "s-alias", status: "working", lastActivityAt: NOW - 5 },
+        // Orphan synthetic-only Codex record on a closed tab must NOT leak into agentSurfaces
+        { id: "fallback-orphan", sessionId: "fallback-orphan", kind: "codex", surfaceId: "s-closed-tab", status: "working", lastActivityAt: NOW - 5 },
+      ],
+    },
+    0,
+    NOW
+  );
+  const codexAgentsById = new Map(mCodexExited.agentSurfaces.map((r) => [r.surfaceId || r.id, r]));
+  const codexShellsById = new Map(mCodexExited.shellSurfaces.map((r) => [r.surfaceId || r.id, r]));
+  assert.equal(codexAgentsById.get("s-live")?.status, "idle", "Live Codex UUID idle session must win over fallback-*");
+  assert.equal(codexAgentsById.has("s-exited"), false, "Exited Codex pane with only fallback-* must not appear as an agent");
+  assert.equal(codexShellsById.get("s-exited")?.status, "shell");
+  assert.equal(codexShellsById.get("s-exited")?.label, "zsh");
+  assert.equal(codexAgentsById.has("s-exited-recent"), false, "Recently exited Codex pane with fallback-* must immediately drop to shell");
+  assert.equal(codexShellsById.get("s-exited-recent")?.status, "shell");
+  assert.equal(codexAgentsById.get("s-codex-gate")?.status, "blocked", "Codex fallback-* needs_input must defensively remain blocked even when named session is idle");
+  assert.equal(codexAgentsById.has("s-resolved-gate"), false, "Superseded synthetic needs_input must not be resurrected after synthetic working is excluded");
+  assert.equal(codexShellsById.get("s-resolved-gate")?.status, "shell");
+  assert.equal(codexAgentsById.get("s-named-row")?.status, "work", "Genuine sessionId paired with surface-keyed row id must remain named and working");
+  assert.equal(codexAgentsById.has("p-only"), false, "Panel-only synthetic fallback must drop to shell");
+  assert.equal(codexShellsById.get("p-only")?.status, "shell");
+  assert.equal(codexAgentsById.has("s-alias"), false, "Tab-alias synthetic fallback must drop to shell");
+  assert.equal(codexShellsById.get("s-alias")?.status, "shell");
+  assert.equal(codexAgentsById.has("s-closed-tab"), false, "Orphan synthetic-only Codex record must never leak into agentSurfaces");
+
+  // 4f. Invariant check across codex and antigravity:
+  //     Injecting any synthetic non-approval (working/idle) record in any order, age, or
+  //     with/without an ended named record MUST leave rendered [status, label, rightText]
+  //     identical to the baseline without the synthetic record.
+  for (const kind of ["codex", "antigravity"]) {
+    const baseConfigs = [
+      { name: "empty", agents: [] },
+      { name: "ended-only", agents: [{ id: "uuid-ended", sessionId: "uuid-ended", kind, surfaceId: "s-inv", status: "ended", lastActivityAt: NOW - 15 }] },
+      { name: "named-work", agents: [{ id: "uuid-work", sessionId: "uuid-work", kind, surfaceId: "s-inv", status: "working", sinceEpoch: NOW - 90, lastActivityAt: NOW - 5 }] },
+      { name: "named-idle", agents: [{ id: "uuid-idle", sessionId: "uuid-idle", kind, surfaceId: "s-inv", status: "idle", lastActivityAt: NOW - 120 }] },
+      { name: "named-gate", agents: [{ id: "uuid-gate", sessionId: "uuid-gate", kind, surfaceId: "s-inv", status: "needs_input", lastActivityAt: NOW - 20 }] },
+    ];
+    const syntheticNoise = [
+      { id: "fallback-deadbeef", sessionId: "fallback-deadbeef", kind, surfaceId: "s-inv", status: "working", sinceEpoch: NOW - 7200, lastActivityAt: NOW - 2 },
+      { id: `${kind}:s-inv`, sessionId: `${kind}:s-inv`, kind, surfaceId: "s-inv", status: "idle", lastActivityAt: NOW - 1 },
+    ];
+    const project = (agents, title) => {
+      const m = buildWorkspaceModel(
+        {
+          id: "ws-inv",
+          title: "Invariant",
+          directory: "/repo",
+          selected: false,
+          unread: 0,
+          tabs: [{ surfaceId: "s-inv", title, directory: "/repo", focused: false, hasUnread: false }],
+          agents,
+        },
+        0,
+        NOW
+      );
+      const row = m.agentSurfaces[0] || m.shellSurfaces[0];
+      return [m.agentSurfaces.length, m.shellSurfaces.length, row.status, row.label, row.rightText];
+    };
+    for (const title of ["zsh", "Custom prompt title"]) {
+      for (const cfg of baseConfigs) {
+        const expected = project(cfg.agents, title);
+        for (const noise of syntheticNoise) {
+          assert.deepEqual(project([...cfg.agents, noise], title), expected, `${kind}/${cfg.name}/${title} + trailing synthetic`);
+          assert.deepEqual(project([noise, ...cfg.agents], title), expected, `${kind}/${cfg.name}/${title} + leading synthetic`);
+        }
+      }
+    }
+  }
+  console.log("PASS synthetic fallback authority regressions & invariants (6 suites)");
 }
 
 // ---------------------------------------------------------------------------
