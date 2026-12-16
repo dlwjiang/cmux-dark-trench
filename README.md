@@ -22,7 +22,7 @@ When running 4–6 split panes in cmux (multiple coding agents alongside live de
 
 ## Quick Install
 
-> **Works with all coding agents** (Claude Code, Codex, Gemini, OpenCode, Antigravity, etc.). Dark Trench styling, the Flight Strips sidebar, and `--with-zsh-ports` are agent-agnostic; `--with-agy-hooks` adds extra Antigravity CLI (`agy`) lifecycle fixes.
+> Styling works across agents. Flight Strips uses lifecycle events from cmux for agent badges. `--with-zsh-ports` also restores the Codex launcher in interactive zsh when a Node version manager shadows it. `--with-agy-hooks` adds Antigravity CLI (`agy`) lifecycle fixes.
 
 ```bash
 git clone https://github.com/dlwjiang/cmux-dark-trench.git
@@ -33,7 +33,7 @@ cd cmux-dark-trench
 Add optional bridges depending on your setup:
 
 ```bash
-# If you use Relay / cmux Socket Password mode (fixes purple :port badges):
+# If you use Relay, cmux Socket Password mode, or Codex with NVM in zsh:
 ./install.sh --with-zsh-ports
 
 # If you also use Antigravity CLI (agy) — fixes status badges & Ruby Red approve:
@@ -50,7 +50,7 @@ What `./install.sh` does (safely and non-destructively):
 **Options:**
 ```bash
 ./install.sh --with-agy-hooks   # Fix Antigravity (agy) status badges & Ruby approve (~/.gemini/config/hooks.json + ~/.zshrc)
-./install.sh --with-zsh-ports   # Fix purple :port badges when cmux Socket Control Mode is Password (~/.zshrc)
+./install.sh --with-zsh-ports   # Fix Password-mode ports and Codex launcher shadowing in zsh (~/.zshrc)
 ./install.sh --no-sidebar       # Pane styling only (keep your current sidebar)
 ./install.sh --uninstall        # Cleanly remove pack reference, Ghostty/zsh/hook wiring, and reload
 ```
@@ -72,6 +72,12 @@ The pack registers three `settingPresets` in cmux so you can switch active-pane 
 ## Flight Strips Sidebar
 
 `sidebars/flight-strips.js` renders every workspace as a numbered raised Instrument Bay card — header with `⌘1–9` index, workspace title, right-of-title alert badge, project root path, and git branch, followed by compact agent and shell rows (separated by a hairline), `5.5×5.5` status LEDs, direct-to-surface hover jump pills, a `2px` right-edge focus bar on the active surface, live listening-port detection (ignoring macOS ephemeral IPC ports `>= 49152`), and stale-hook / multi-agent tiebreaking cleanup. Right-click a card to rename, pin, mark read/unread, reorder, or close.
+
+### Session labels
+
+Flight Strips prefers a descriptive tab title from the CLI or a manual rename. If the tab only shows a project, command, or activity indicator, the row falls back to the agent's session title and then the last prompt. Codex rows keep the thread name and drop the spinner, approval indicator, and matching project suffix. If your Codex title is customized, include `thread-name` in `/title`.
+
+With `--with-agy-hooks`, the bridge checks Antigravity's local `conversation_summaries.db` for the current conversation's title at the start and end of a turn. It reads only the title, opens the database read-only, and keeps the prompt fallback if the title is unavailable. A new topic replaces the previous bridge label in both the tab and sidebar if the tab still has that label. No extra model call is needed.
 
 ### Status Color Semantics
 
@@ -101,7 +107,11 @@ See [`docs/architecture-and-fsm.md`](docs/architecture-and-fsm.md) for the full 
 
 ## Known `cmux` Gotchas & Workarounds (Included)
 
-While running Flight Strips daily on `cmux` v0.65.x with multiple Antigravity (`agy`) agents and local dev servers, we hit several subtle `cmux` / hook edge cases. Every one of these is fixed in this repo without touching `cmux.app`:
+### Codex shows as a shell in zsh
+
+NVM can put its own `codex` ahead of cmux's per-pane launcher. The terminal title still changes, but cmux misses the prompt and stop events. With `--with-zsh-ports`, the zsh integration uses the current pane's existing launcher for interactive `codex` commands. It preserves PATH, aliases, functions, and the `CMUX_CODEX_HOOKS_DISABLED=1` opt-out. Direct executable paths and scripts with their own PATH can still skip the launcher.
+
+Open a new pane and run `whence -v codex`. The result should point to `cmux-cli-shims/<surface>/codex`. Start Codex or use `codex resume` to choose an existing conversation. Already running processes keep their launch settings. The bundled cmux 0.65.2 launcher can skip Codex's usual per-hook trust prompt for that invocation. Review enabled hooks before using it.
 
 ### 1. Socket Control Mode = `Password` breaks purple `:port` badges (`tty=nil`, `ports=[]`)
 - **Symptom:** If you enable **Settings → Automation → Socket Control Mode = Password** (required for mobile remotes like [Relay](https://github.com/dlwjiang/cmuxRelay)), every new terminal shows grey `shell` instead of purple `:3000` / `:8765` even when a dev server is actively listening.
@@ -148,7 +158,7 @@ Then complete two quick one-time steps:
    ```
    This renders a TrueColor statusline (model chip, effort pips, mode pills, git branch, cwd, context bar, quota, cost), powers **Ruby Red `approve`** when `agy` pauses for an interactive tool confirmation, **and** self-heals active background tasks (`task_count > 0`) even in already-running pre-install panes. *(If you previously had a standalone `~/.gemini/antigravity-cli/statusline.py` copy, replace it with a symlink or run `/statusline` above so updates from `./install.sh` always apply.)*
 
-### 2. Optional: Real Session Titles (`agy-title.py`)
+### 2. Optional terminal titles without the bridge (`agy-title.py`)
 `sidebars/agy-title.py` reads `agy`'s session-state JSON from stdin and outputs the active `conversation_title`. Add to `~/.gemini/antigravity-cli/settings.json`:
 ```json
 "title": {
@@ -201,6 +211,7 @@ node tests/test_flight_strips.mjs
 python3 tests/verify_bridge.py
 python3 tests/test_bridge_fsm.py
 python3 tests/verify_statusline.py
+python3 tests/test_codex_launcher.py
 zsh -n shell/cmux-ports-password-mode.zsh
 bash -n install.sh
 ```

@@ -12,6 +12,7 @@ from collections import deque
 import json
 import os
 import random
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -310,6 +311,9 @@ class TestBridgeCLIEndToEnd(unittest.TestCase):
             f.write(
                 "#!/usr/bin/env python3\n"
                 "import json, os, sys\n"
+                "if 'list-panels' in sys.argv:\n"
+                "  print(json.dumps({'surfaces': [{'id': os.environ['CMUX_SURFACE_ID'].lower(),\n"
+                "                                  'title': os.getenv('MOCK_TITLE', '')}]}))\n"
                 "rec = {\n"
                 "  'args': sys.argv[1:],\n"
                 "  'stdin': sys.stdin.read(),\n"
@@ -329,6 +333,7 @@ class TestBridgeCLIEndToEnd(unittest.TestCase):
             os.unlink(self.cmux_log)
         env = os.environ.copy()
         env.update({
+            "HOME": self.tmpdir.name,
             "CMUX_SURFACE_ID": "9C2B7DDD-F5C8-4A43-977E-6C76DD73EAC2",
             "CMUX_WORKSPACE_ID": "WS-COLLAB-1111",
             "CMUX_SOCKET_PATH": self.sock_path,
@@ -353,6 +358,49 @@ class TestBridgeCLIEndToEnd(unittest.TestCase):
             with open(self.cmux_log, "r", encoding="utf-8") as f:
                 calls = [json.loads(line) for line in f if line.strip()]
         return proc, calls
+
+    def test_topic_replaces_prompt_and_tracks_native_title_changes(self):
+        root = {"conversationId": "c1", "lastUserInput": "ok let's do the diagnostic"}
+        _, calls = self.run_bridge("pre-invocation", root)
+        self.assertEqual(calls[-1]["args"][-1], root["lastUserInput"])
+
+        directory = os.path.join(self.tmpdir.name, ".gemini", "antigravity-cli")
+        os.makedirs(directory)
+        db = sqlite3.connect(os.path.join(directory, "conversation_summaries.db"))
+        self.addCleanup(db.close)
+        db.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT)")
+        db.executemany("INSERT INTO conversation_summaries VALUES (?, ?)", [
+            ("child", "Worker task"), ("c1", "Bilingual TTS\nFlashcard Model"),
+        ])
+        db.commit()
+
+        _, calls = self.run_bridge("pre-invocation", {**root, "invocationNum": 3})
+        self.assertEqual(len(calls), 1)
+        _, calls = self.run_bridge("stop", {"conversationId": "child", "parentConversationId": "c1"})
+        self.assertEqual(calls, [])
+        _, calls = self.run_bridge("stop", {**root, "fullyIdle": False, "terminationReason": "NO_TOOL_CALL"})
+        self.assertEqual(calls, [])
+        _, calls = self.run_bridge("stop", root, {"MOCK_TITLE": root["lastUserInput"]})
+        self.assertIn("stop", calls[0]["args"])
+        self.assertIn("rename-tab", calls[-1]["args"])
+        topic = "Bilingual TTS Flashcard Model"
+        self.assertEqual(calls[-1]["args"][-1], topic)
+
+        followup = {"conversationId": "c1", "lastUserInput": "go ahead", "invocationNum": 0}
+        _, calls = self.run_bridge("pre-invocation", followup)
+        self.assertFalse(any("rename-tab" in c["args"] or "list-panels" in c["args"] for c in calls))
+        db.execute("UPDATE conversation_summaries SET title = 'Speech Timing' WHERE conversation_id = 'c1'")
+        db.commit()
+        _, calls = self.run_bridge("stop", root, {"MOCK_TITLE": "My custom title"})
+        self.assertFalse(any("rename-tab" in c["args"] for c in calls))
+        _, calls = self.run_bridge("pre-invocation", followup, {"MOCK_TITLE": topic})
+        self.assertEqual(calls[-1]["args"][-1], "Speech Timing")
+
+        db.execute("DROP TABLE conversation_summaries")
+        db.commit()
+        _, calls = self.run_bridge("stop", root)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("stop", calls[0]["args"])
 
     def test_single_writer_stop_suppression_and_env_stripping(self) -> None:
         # 1. PreInvocation forwards prompt-submit with CMUX_ANTIGRAVITY_HOOKS_DISABLED stripped

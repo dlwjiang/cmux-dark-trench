@@ -32,7 +32,7 @@ Usage: ./install.sh [options]
 Options:
   --no-sidebar      Install only the Dark Trench pane styling (keep your current sidebar)
   --with-agy-hooks  Fix Antigravity (agy) status badges & Ruby approve (~/.gemini/config/hooks.json + ~/.zshrc)
-  --with-zsh-ports  Fix purple :port badges when cmux Socket Control Mode is Password (~/.zshrc)
+  --with-zsh-ports  Fix Password-mode ports and Codex launcher shadowing in zsh (~/.zshrc)
   --uninstall       Remove pack references, Ghostty/zsh/hook wiring, and installed pack files
   -h, --help        Show this help message
 USAGE

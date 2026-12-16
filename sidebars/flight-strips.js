@@ -429,7 +429,11 @@ function isBoilerplateAgentText(text) {
     lower === "ready for input" ||
     lower === "idle" ||
     lower === "needs input" ||
-    lower === "antigravity" ||
+    CLI_CANONICAL_KIND.has(lower) ||
+    lower === "claude code" ||
+    lower === "openai codex" ||
+    lower === "gemini cli" ||
+    lower === "action required" ||
     lower === "antigravity cli is ready for input" ||
     lower === "cli is ready for input"
   );
@@ -440,15 +444,23 @@ function isGenericCliTabTitle(rawTitle) {
   if (!t) return true;
   const lower = t.toLowerCase();
   if (isBoilerplateAgentText(lower)) return true;
-  // Bare CLI command or CLI with flags (e.g. "agy", "agy -c", "claude --resume ...")
-  if (/^(agy|antigravity|claude|codex|opencode|omo|gemini|cursor|pi|amp|kiro)(\s|$)/i.test(t)) {
+  // A topic like "Gemini Decisions API" can also begin with a CLI name.
+  if (/^(agy|antigravity|claude|codex|opencode|omo|gemini|cursor|pi|amp|kiro)\s+(?:--?\w|resume\b|exec\b|continue\b)/i.test(t)) {
     return true;
   }
   return false;
 }
 
-function extractDescriptiveTabTitle(tab) {
-  const raw = parseSwarmTitle(tab?.title).title;
+function extractDescriptiveTabTitle(tab, agent, headerRoot) {
+  let raw = parseSwarmTitle(tab?.title).title;
+  const isProject = (value) => [tab?.directory, agent?.directory, headerRoot].some(dir => dir && dirTail(dir) === value);
+  if (canonicalAgentKind(agent) === "codex") {
+    // Codex renders activity + thread name + project. Keep the topic stable
+    // while its spinner or action-required indicator changes.
+    raw = raw.replace(/^(?:[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]|\[ [!.] \] Action Required)\s*(?:\|\s*)?/, "");
+    const suffix = raw.lastIndexOf(" | ");
+    if (suffix >= 0 && isProject(raw.slice(suffix + 3))) raw = raw.slice(0, suffix).trim();
+  }
   if (!raw || isPlainShellTitle({ title: raw }) || isGenericCliTabTitle(raw)) return "";
 
   // If a statusline-style title is used ("● Neon (high) · Project — Session Title"),
@@ -463,30 +475,30 @@ function extractDescriptiveTabTitle(tab) {
   }
 
   const cleaned = stripTextNoise(raw);
-  return isBoilerplateAgentText(cleaned) ? "" : cleaned;
+  return isBoilerplateAgentText(cleaned) || isProject(cleaned) ? "" : cleaned;
 }
 
-function cleanAgentLabel(agent, tab, status) {
-  // 1. Agent session title reported by cmux (e.g. Claude / Codex first prompt)
+function cleanAgentLabel(agent, tab, status, headerRoot) {
+  // Native thread names and manual renames can change after cmux records
+  // the opening prompt. Ignore generic process, activity and project titles.
+  const descriptiveTab = extractDescriptiveTabTitle(tab, agent, headerRoot);
+  if (descriptiveTab) return descriptiveTab;
+
   const agentTitle = stripTextNoise(agent?.title);
   if (!isBoilerplateAgentText(agentTitle)) return agentTitle;
 
-  // 2. Descriptive terminal tab title (e.g. from agy's native `title` script or manual rename)
-  const descriptiveTab = extractDescriptiveTabTitle(tab);
-  if (descriptiveTab) return descriptiveTab;
-
-  // 3. Per-surface last submitted prompt tracked by cmux (`w.tabs[k].latestPrompt`)
+  // Per-surface last submitted prompt tracked by cmux (`w.tabs[k].latestPrompt`)
   const tabPrompt = stripTextNoise(tab?.latestPrompt);
   if (!isBoilerplateAgentText(tabPrompt)) return tabPrompt;
 
-  // 4. Active running child subagent label, if any
+  // Active running child subagent label, if any
   const runningChild = list(agent?.children).find((c) => c && c.running && c.label);
   if (runningChild) {
     const childLabel = stripTextNoise(runningChild.label);
     if (!isBoilerplateAgentText(childLabel)) return childLabel;
   }
 
-  // 5. Clean fallback
+  // Clean fallback
   const tabTitle = String(tab?.title || "").trim();
   if (/^agy\s+-c\b/i.test(tabTitle)) return "Antigravity (resume)";
 
@@ -749,7 +761,7 @@ function buildWorkspaceModel(w, index, now) {
     else if (sPorts.length > 0) status = "serving";
     else if (unread > 0 && surfaceHasUnread) status = "attn";
 
-    const label = hasAgent ? cleanAgentLabel(agent, tab, status) : cleanShellLabel(tab);
+    const label = hasAgent ? cleanAgentLabel(agent, tab, status, headerRoot) : cleanShellLabel(tab);
     const relPath = relativeDirDisplay(shortDir, headerRoot, tab?.title);
 
     const since = hasAgent ? (epochNum(agent.sinceEpoch) ?? epochNum(agent.lastActivityAt)) : null;

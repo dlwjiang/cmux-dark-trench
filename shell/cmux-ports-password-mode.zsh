@@ -1,4 +1,4 @@
-# cmux Password-mode TTY & listening-port bridge for zsh
+# cmux zsh integration for agent launchers, TTYs and listening ports
 #
 # Why this exists:
 # When cmux Socket Control Mode is set to "Password" (required for mobile relay
@@ -14,6 +14,26 @@
 #
 #   [[ -f ~/.config/cmux/packs/dark-trench/cmux-ports-password-mode.zsh ]] && \
 #     source ~/.config/cmux/packs/dark-trench/cmux-ports-password-mode.zsh
+
+# A login shell can put NVM's codex ahead of the per-surface launcher that
+# cmux already supplied. Resolve just the interactive command to that launcher.
+# PATH stays intact so its real executable lookup and other commands still work.
+# Recheck at the prompt because "nvm use" and PATH assignments clear zsh's hash.
+if [[ -o interactive && -n "${CMUX_WORKSPACE_ID:-}" && -n "${CMUX_SURFACE_ID:-}" ]]; then
+  _cmux_dt_prefer_codex_launcher() {
+    emulate -L zsh
+    [[ "${CMUX_CODEX_HOOKS_DISABLED:-0}" != 1 && "${CMUX_SURFACE_ID:-}" != *[^a-zA-Z0-9_-]* ]] || return 0
+    (( ${+aliases[codex]} || ${+functions[codex]} )) && return 0
+    local dir="$HOME/.cmuxterm/cmux-cli-shims/$CMUX_SURFACE_ID"
+    # Never add a directory or revive a shim that cmux left off PATH.
+    (( ${path[(Ie)$dir]} )) || return 0
+    [[ -f "$dir/codex" && -x "$dir/codex" && -O "$dir/codex" && ! -L "$dir/codex" ]] || return 0
+    builtin hash codex="$dir/codex"
+  }
+  autoload -Uz add-zsh-hook
+  add-zsh-hook precmd _cmux_dt_prefer_codex_launcher
+  _cmux_dt_prefer_codex_launcher
+fi
 
 # Guard against double-registration if sourced more than once
 (( ${+_CMUX_DT_PORTS_HOOK_LOADED} )) && return 0

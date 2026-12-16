@@ -222,6 +222,7 @@ class ExternalContext:
     statusline_confirm_applied: bool = False
     needs_pid_heal: bool = False
     owner_agy_alive: bool = False
+    conversation_title: str = ""
 
 
 @dataclass(frozen=True)
@@ -629,22 +630,27 @@ def step(
         next_swarm_active = swarm_active if same_active_conv else False
         next_displayed = displayed_swarm_count(next_workers, next_swarm_active)
 
+        title_action = None
+        if prompt or ext.conversation_title:
+            title_action = Action("update_tab_title", {
+                "convId": conv_id,
+                "prompt": prompt,
+                "topic": ext.conversation_title,
+                "invNum": inv_num,
+                "swarmCount": next_displayed,
+                "forceSwarmSync": next_displayed != prev_displayed,
+            })
+        elif next_displayed != prev_displayed:
+            title_action = Action("sync_swarm_title", {"convId": conv_id or state.conv_id, "count": next_displayed})
+
         # Keep Ruby intact when a child ask or statusline tool confirmation is open.
         if remaining_asks or ext.has_statusline_confirm:
             if ext.needs_pid_heal:
                 actions.append(Action("heal_session", {"convId": conv_id, "cwd": ext.cwd, "emitPromptSubmit": False}))
             if ext.has_statusline_confirm and not ext.statusline_confirm_applied:
                 actions.append(Action("promote_statusline_confirm", {"cwd": ext.cwd, "convId": conv_id}))
-            if prompt:
-                actions.append(Action("update_tab_title", {
-                    "convId": conv_id,
-                    "prompt": prompt,
-                    "invNum": inv_num,
-                    "swarmCount": next_displayed,
-                    "forceSwarmSync": next_displayed != prev_displayed,
-                }))
-            elif next_displayed != prev_displayed:
-                actions.append(Action("sync_swarm_title", {"convId": conv_id or state.conv_id, "count": next_displayed}))
+            if title_action:
+                actions.append(title_action)
             next_state = SurfaceState(
                 phase="blocked",
                 conv_id=conv_id or state.conv_id,
@@ -667,16 +673,8 @@ def step(
                 "recordClobber": False,
                 "convId": conv_id,
             }))
-        if prompt:
-            actions.append(Action("update_tab_title", {
-                "convId": conv_id,
-                "prompt": prompt,
-                "invNum": inv_num,
-                "swarmCount": next_displayed,
-                "forceSwarmSync": next_displayed != prev_displayed,
-            }))
-        elif next_displayed != prev_displayed:
-            actions.append(Action("sync_swarm_title", {"convId": conv_id or state.conv_id, "count": next_displayed}))
+        if title_action:
+            actions.append(title_action)
 
         next_state = SurfaceState(
             phase="working",
@@ -806,9 +804,16 @@ def step(
         actions = []
         if had_own_ask:
             actions.append(Action("mark_surface_read"))
-        if prev_displayed > 0:
+        if prev_displayed > 0 and not ext.conversation_title:
             actions.append(Action("sync_swarm_title", {"convId": conv_id or state.conv_id, "count": 0}))
         actions.append(Action("cmux_stop", {"payload": payload}))
+        # The native title may only become available during the first turn.
+        if ext.conversation_title:
+            actions.append(Action("update_tab_title", {
+                "convId": conv_id,
+                "topic": ext.conversation_title,
+                "forceSwarmSync": prev_displayed > 0,
+            }))
         next_state = SurfaceState(
             phase="idle",
             conv_id=conv_id or state.conv_id,

@@ -34,6 +34,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import closing
+from pathlib import Path
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 LIB_DIR = os.path.join(SCRIPT_DIR, "lib")
@@ -46,6 +48,7 @@ from bridge_fsm import (  # noqa: E402
     Action,
     ExternalContext,
     SurfaceState,
+    clean_prompt_title,
     displayed_swarm_count,
     effective_conv_id,
     is_subagent_payload,
@@ -669,6 +672,46 @@ def execute_heal_session(conv_id: str, cwd: str, surface_id: str, emit_prompt_su
 SWARM_PREFIX_RE = re.compile(r"^⚡\d+\s*·\s*")
 
 
+def conversation_title(conv_id: str) -> str:
+    """Read just the native topic, without waiting for agy's writer or creating a DB."""
+    if not conv_id:
+        return ""
+    try:
+        import sqlite3
+    except ImportError:
+        return ""
+    try:
+        db = Path.home() / ".gemini/antigravity-cli/conversation_summaries.db"
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0)) as conn:
+            row = conn.execute(
+                "SELECT title FROM conversation_summaries WHERE conversation_id = ?", (conv_id,)
+            ).fetchone()
+    except (OSError, RuntimeError, sqlite3.Error):
+        return ""
+    if not row or not isinstance(row[0], str):
+        return ""
+    title = clean_prompt_title(re.sub(r"[\x00-\x1f\x7f]", " ", row[0]))
+    return "" if title.casefold() in {"untitled", "new chat", "new conversation", "antigravity"} else title
+
+
+def matches_cached_title(workspace_id: str, surface_id: str, previous: str) -> bool:
+    """Only replace a cached label if the user hasn't renamed the tab since."""
+    if not workspace_id or not surface_id:
+        return False
+    try:
+        result = subprocess.run(
+            [resolve_cmux_bin(), "--socket", resolve_socket(), "--json", "--id-format", "both",
+             "list-panels", "--workspace", workspace_id],
+            capture_output=True, timeout=1, check=True,
+        )
+        for panel in json.loads(result.stdout)["surfaces"]:
+            if surface_id.lower() in (str(panel.get("id")).lower(), str(panel.get("ref")).lower()):
+                return SWARM_PREFIX_RE.sub("", panel["title"]) == previous
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return False
+
+
 def format_tab_title(base_title: str, swarm_count: int) -> str:
     clean = SWARM_PREFIX_RE.sub("", (base_title or "").strip()).strip()
     if swarm_count > 0:
@@ -715,36 +758,28 @@ def update_tab_title(
     inv_num: object,
     swarm_count: int = 0,
     force_swarm_sync: bool = False,
+    topic: str = "",
 ) -> bool:
-    if not prompt:
-        if force_swarm_sync:
-            return sync_swarm_title(workspace_id, surface_id, conv_id, swarm_count)
-        return False
     key = conv_id or "__default__"
     state = read_json_file(title_state_path(surface_id))
     prev_title = str(state.get(key) or "")
-
-    if prev_title and isinstance(inv_num, int) and inv_num > 0:
+    title = topic or prompt
+    inner_call = isinstance(inv_num, int) and inv_num > 0
+    upgrade = topic or (is_trivial_title(prev_title) and not is_trivial_title(prompt))
+    if not title or title == prev_title or (prev_title and (inner_call or not upgrade)):
         if force_swarm_sync:
             return sync_swarm_title(workspace_id, surface_id, conv_id, swarm_count)
-        return False
-
-    should_set = (not prev_title) or (is_trivial_title(prev_title) and not is_trivial_title(prompt))
-    if not should_set:
-        if key in state:
-            state[key] = state.pop(key)
-            _save_title_state(surface_id, state)
-        if force_swarm_sync:
-            return sync_swarm_title(workspace_id, surface_id, conv_id, swarm_count)
-        return False
+        return True
+    if prev_title and not matches_cached_title(workspace_id, surface_id, prev_title):
+        return True
 
     args = ["rename-tab", "--surface", surface_id]
     if workspace_id:
         args.extend(["--workspace", workspace_id])
-    args.extend(["--title", format_tab_title(prompt, swarm_count)])
+    args.extend(["--title", format_tab_title(title, swarm_count)])
     if run_cmux(args):
         state.pop(key, None)
-        state[key] = prompt
+        state[key] = title
         _save_title_state(surface_id, state)
         return True
     return False
@@ -982,6 +1017,7 @@ def execute_action(action: Action, workspace_id: str, surface_id: str) -> bool:
             data.get("invNum"),
             swarm_count=int(data.get("swarmCount") or 0),
             force_swarm_sync=bool(data.get("forceSwarmSync")),
+            topic=str(data.get("topic") or ""),
         )
     if kind == "sync_swarm_title":
         return sync_swarm_title(
@@ -1031,6 +1067,11 @@ def dispatch_event(mode: str, payload: dict) -> None:
             else False
         )
 
+        # Inner tool invocations and child workers never need a topic lookup.
+        lookup_title = not subagent and (
+            (mode == "pre-invocation" and not payload.get("invocationNum"))
+            or (mode == "stop" and own_conv == prev_state.conv_id)
+        )
         ext = ExternalContext(
             now=now,
             cwd=cwd,
@@ -1038,6 +1079,7 @@ def dispatch_event(mode: str, payload: dict) -> None:
             statusline_confirm_applied=confirm_applied,
             needs_pid_heal=needs_heal,
             owner_agy_alive=owner_alive,
+            conversation_title=conversation_title(own_conv) if lookup_title else "",
         )
         res = step(prev_state, mode, payload, ext)
 

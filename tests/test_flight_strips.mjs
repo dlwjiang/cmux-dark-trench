@@ -91,6 +91,29 @@ assert.equal(typeof buildWorkspaceModel, "function", "buildWorkspaceModel must b
 
 const NOW = 1796621400;
 
+{
+  const label = (kind, title, agentTitle = "ok let's do the diagnostic") => {
+    const model = buildWorkspaceModel({
+      id: "ws-topics",
+      tabs: [{ surfaceId: "s1", title, directory: "/src/trench", latestPrompt: "go ahead" }],
+      agents: [{ id: "a1", surfaceId: "s1", kind, title: agentTitle, status: "working" }],
+    }, 0, NOW);
+    return model.agentSurfaces[0].label;
+  };
+  assert.equal(label("antigravity", "⚡3 · Bilingual TTS Flashcard Model"), "Bilingual TTS Flashcard Model");
+  assert.equal(label("agy", "Gemini Decisions API"), "Gemini Decisions API");
+  assert.equal(label("agy", "agy -c", "Session title"), "Session title");
+  for (const activity of ["", "⠋ ", "⠙ | ", "[ ! ] Action Required | ", "[ . ] Action Required | "]) {
+    assert.equal(label("codex", activity + "Improve left-side label clarity | trench"), "Improve left-side label clarity");
+    assert.equal(label("codex", activity + "trench", "Fix sidebar"), "Fix sidebar");
+  }
+  assert.equal(label("codex", "Fix A | B | trench"), "Fix A | B");
+  assert.equal(label("codex", "codex resume --last", "Fix sidebar"), "Fix sidebar");
+  assert.equal(label("claude", "Claude Code", "Deck import"), "Deck import");
+  assert.equal(label("claude", "New deck design"), "New deck design");
+  assert.equal(label("custom-harness", "My manual label"), "My manual label");
+}
+
 // ---------------------------------------------------------------------------
 // 1. Exact Collab / Kanso / Garden regressions
 // ---------------------------------------------------------------------------
